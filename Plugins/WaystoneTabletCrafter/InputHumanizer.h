@@ -142,14 +142,10 @@ inline void Cancel() {
 }
 
 // Frame-driven non-blocking glide & click (zero Sleep() on DrawUI thread).
+// The plugin checks the stop keys before this and cancels.
 inline void Tick() {
     auto& s = ClickState();
     if (s.Phase == ClickPhase::Idle) return;
-
-    if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) || (GetAsyncKeyState(VK_F8) & 0x8000)) {
-        Cancel();
-        return;
-    }
 
     const auto now = std::chrono::steady_clock::now();
 

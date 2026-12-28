@@ -3,13 +3,14 @@
 // In-game Waystone Crafter module (POEFixer SDK v6).
 // Reads visible waystones & currency via InventoryService, evaluates affixes
 // and map-stat totals (8102-8106), and applies currency via Win32 SendInput
-// using a non-blocking state machine with F7 Start / F8 or Esc Emergency Stop.
+// using a non-blocking state machine. The plugin starts and stops it (hotkeys and stash bar).
 
 #pragma once
 
 #include <plugin_sdk/PluginSDK.h>
 #include "InputHumanizer.h"
 #include "CardUi.h"
+#include "Hotkeys.h"
 
 #include <imgui.h>
 
@@ -33,14 +34,35 @@ constexpr int kStatMonsterRarity       = 8105;
 constexpr int kStatMonsterEff          = 8106;
 constexpr int kStatWaystoneDropChance  = 8107;
 
+// What the Map Picker may take, as a combinable mask. A rare waystone holds 6 mods before corruption.
+constexpr int kFullRareAffixes = 6;
+constexpr int kPickNormal      = 1;
+constexpr int kPickMagic       = 2;
+constexpr int kPickRareOpen    = 4;   // rare with room for more mods
+constexpr int kPickRareFull    = 8;
+constexpr int kPickRare        = kPickRareOpen | kPickRareFull;
+constexpr int kPickAll         = kPickNormal | kPickMagic | kPickRare;
+
+struct PickKind {
+    int         Mask;
+    const char* Name;
+};
+inline constexpr PickKind kPickKinds[] = {
+    { kPickNormal,   "Normal" },
+    { kPickMagic,    "Magic" },
+    { kPickRareOpen, "Rare not full" },
+    { kPickRareFull, "Rare full" },
+};
+constexpr int kPickKindCount = 4;
+
 struct PickPreset {
     std::string Name             = "Default";
-    int         PickCount        = 1;
+    int         PickCount        = 0;   // 0 = no limit: until the inventory is full
     int         MinTier          = 15;
     int         MaxTier          = 0;   // 0 = any
     int         MinAffixes       = 6;
     int         MaxAffixes       = 0;   // 0 = any
-    int         RarityFilter     = 1;   // 0=Any, 1=Rare only
+    int         Kinds            = kPickRare; // kPick* mask
     int         Corruption       = 0;   // 0=Any, 1=Corrupted only, 2=Not corrupted
     int         SortBy           = 0;   // 0=Item Rarity, 1=Pack Size, 2=Monster Eff, 3=Waystone Drop, 4=Slot order
     bool        SortAscending    = false; // false = Highest first, true = Lowest first
@@ -118,12 +140,12 @@ struct Config {
 
     // Map Picker (Stash -> Inventory)
     bool PickHighlight        = true;
-    int  PickCount            = 1;
+    int  PickCount            = 0;   // 0 = no limit: until the inventory is full
     int  PickMinTier          = 15;
     int  PickMaxTier          = 0;
     int  PickMinAffixes       = 6;
     int  PickMaxAffixes       = 0;
-    int  PickRarityFilter     = 1;   // 0=Any, 1=Rare only
+    int  PickKinds            = kPickRare; // kPick* mask
     int  PickCorruption       = 0;   // 0=Any, 1=Corrupted only, 2=Not corrupted
     int  PickSortBy           = 0;   // 0=Item Rarity, 1=Pack Size, 2=Monster Eff, 3=Waystone Drop, 4=Slot order
     bool PickSortAscending    = false; // false=Highest first, true=Lowest first
@@ -142,9 +164,40 @@ struct Config {
     // Customizable Map Picker Loadouts / Presets
     int ActivePickPreset = 0;
     std::vector<PickPreset> PickPresets = {
-        { "Chill 6-Mod",  1, 15, 0, 6, 6, 1, 2, 0, true,  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, "Temporal Chains, Recovery Rate" },
-        { "Juiced 8-Mod", 1, 15, 0, 8, 0, 1, 0, 0, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, "" },
+        { "Chill 6-Mod",  0, 15, 0, 6, 6, kPickRare, 2, 0, true,  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, "Temporal Chains, Recovery Rate" },
+        { "Juiced 8-Mod", 0, 15, 0, 8, 0, kPickRare, 0, 0, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, "" },
+        CraftingPreset("Normal",        kPickNormal),
+        CraftingPreset("Magic",         kPickMagic),
+        CraftingPreset("Rare not full", kPickRareOpen),
+        CraftingPreset("Rare full",     kPickRareFull),
+        CraftingPreset("All uncorrupted", kPickAll),
     };
+
+    // A loadout that takes uncorrupted waystones of the given kinds, in slot order.
+    static PickPreset CraftingPreset(const char* name, int kinds) {
+        PickPreset p;
+        p.Name       = name;
+        p.Kinds      = kinds;
+        p.MinAffixes = 0;
+        p.Corruption = 2;
+        p.SortBy     = 4;
+        p.SkipMods.clear();
+        return p;
+    }
+
+    // Settings from before 1.1.0: they had a pick limit and a rarity filter in place of the kinds.
+    static int KindsFromRarityFilter(int rarityFilter, int minAffixes) {
+        return (rarityFilter == 1 || minAffixes > 2) ? kPickRare : kPickAll;
+    }
+
+    void AddMissingCraftingPresets() {
+        for (const auto& def : Config{}.PickPresets) {
+            if (def.SortBy != 4 || PickPresets.size() >= 32) continue;
+            const bool exists = std::any_of(PickPresets.begin(), PickPresets.end(),
+                                            [&](const PickPreset& p) { return p.Name == def.Name; });
+            if (!exists) PickPresets.push_back(def);
+        }
+    }
 
     void ApplyPickPreset(int idx) {
         if (idx < 0 || static_cast<size_t>(idx) >= PickPresets.size()) return;
@@ -155,7 +208,7 @@ struct Config {
         PickMaxTier          = p.MaxTier;
         PickMinAffixes       = p.MinAffixes;
         PickMaxAffixes       = p.MaxAffixes;
-        PickRarityFilter     = p.RarityFilter;
+        PickKinds            = p.Kinds;
         PickCorruption       = p.Corruption;
         PickSortBy           = p.SortBy;
         PickSortAscending    = p.SortAscending;
@@ -180,7 +233,7 @@ struct Config {
         p.MaxTier          = PickMaxTier;
         p.MinAffixes       = PickMinAffixes;
         p.MaxAffixes       = PickMaxAffixes;
-        p.RarityFilter     = PickRarityFilter;
+        p.Kinds            = PickKinds;
         p.Corruption       = PickCorruption;
         p.SortBy           = PickSortBy;
         p.SortAscending    = PickSortAscending;
@@ -248,7 +301,7 @@ struct Config {
         out << "  \"PickMaxTier\": "          << PickMaxTier << ",\n";
         out << "  \"PickMinAffixes\": "       << PickMinAffixes << ",\n";
         out << "  \"PickMaxAffixes\": "       << PickMaxAffixes << ",\n";
-        out << "  \"PickRarityFilter\": "     << PickRarityFilter << ",\n";
+        out << "  \"PickKinds\": "            << PickKinds << ",\n";
         out << "  \"PickCorruption\": "       << PickCorruption << ",\n";
         out << "  \"PickSortBy\": "           << PickSortBy << ",\n";
         out << "  \"PickSortAscending\": "    << (PickSortAscending ? "true" : "false") << ",\n";
@@ -274,7 +327,7 @@ struct Config {
             out << "  \"" << pfx << "MaxTier\": "         << p.MaxTier << ",\n";
             out << "  \"" << pfx << "MinAffixes\": "      << p.MinAffixes << ",\n";
             out << "  \"" << pfx << "MaxAffixes\": "      << p.MaxAffixes << ",\n";
-            out << "  \"" << pfx << "RarityFilter\": "    << p.RarityFilter << ",\n";
+            out << "  \"" << pfx << "Kinds\": "           << p.Kinds << ",\n";
             out << "  \"" << pfx << "Corruption\": "      << p.Corruption << ",\n";
             out << "  \"" << pfx << "SortBy\": "          << p.SortBy << ",\n";
             out << "  \"" << pfx << "SortAscending\": "   << (p.SortAscending ? "true" : "false") << ",\n";
@@ -325,7 +378,10 @@ struct Config {
     void Load(const std::filesystem::path& dir) {
         const auto p = dir / "config" / "waystone_crafter.json";
         std::ifstream in(p);
-        if (!in.is_open()) return;
+        if (!in.is_open()) {
+            ApplyPickPreset(static_cast<int>(PickPresets.size()) - 1); // first start: "All uncorrupted"
+            return;
+        }
         const std::string c((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         auto readBool = [&](const char* k, bool fb) -> bool {
             const size_t pos = c.find(std::string("\"") + k + "\"");
@@ -383,12 +439,12 @@ struct Config {
         readInt("MaxChaosPerMap",       1,  30,  MaxChaosPerMap);
         readInt("ActionDelayMs",        60, 600, ActionDelayMs);
         PickSortAscending  = readBool("PickSortAscending", PickSortAscending);
-        readInt("PickCount",            1,  12,  PickCount);
+        readInt("PickCount",            0,  60,  PickCount);
         readInt("PickMinTier",          1,  16,  PickMinTier);
         readInt("PickMaxTier",          0,  16,  PickMaxTier);
         readInt("PickMinAffixes",       0,  8,   PickMinAffixes);
         readInt("PickMaxAffixes",       0,  8,   PickMaxAffixes);
-        readInt("PickRarityFilter",     0,  1,   PickRarityFilter);
+        readInt("PickKinds",            0,  kPickAll, PickKinds);
         readInt("PickCorruption",       0,  2,   PickCorruption);
         readInt("PickSortBy",           0,  4,   PickSortBy);
         readInt("PickMinItemRarity",    0,  300, PickMinItemRarity);
@@ -403,6 +459,13 @@ struct Config {
         readInt("PickMaxWaystoneDrop",  0,  800, PickMaxWaystoneDrop);
         readStr("PickSkipMods", PickSkipMods);
         readInt("ActivePickPreset", 0, 31, ActivePickPreset);
+        const bool legacyPicker = c.find("\"PickKinds\"") == std::string::npos;
+        if (legacyPicker) {
+            int rarityFilter = 1;
+            readInt("PickRarityFilter", 0, 1, rarityFilter);
+            PickKinds = KindsFromRarityFilter(rarityFilter, PickMinAffixes);
+            PickCount = 0;
+        }
         int presetCount = -1;
         readInt("PickPresetCount", 0, 32, presetCount);
         if (presetCount > 0) {
@@ -414,12 +477,18 @@ struct Config {
                 readStr((pfx + "Name").c_str(),             p.Name);
                 readStr((pfx + "SkipMods").c_str(),         p.SkipMods);
                 p.SortAscending = readBool((pfx + "SortAscending").c_str(), p.SortAscending);
-                readInt((pfx + "PickCount").c_str(),        1, 12,  p.PickCount);
+                readInt((pfx + "PickCount").c_str(),        0, 60,  p.PickCount);
                 readInt((pfx + "MinTier").c_str(),          1, 16,  p.MinTier);
                 readInt((pfx + "MaxTier").c_str(),          0, 16,  p.MaxTier);
                 readInt((pfx + "MinAffixes").c_str(),       0, 8,   p.MinAffixes);
                 readInt((pfx + "MaxAffixes").c_str(),       0, 8,   p.MaxAffixes);
-                readInt((pfx + "RarityFilter").c_str(),     0, 1,   p.RarityFilter);
+                readInt((pfx + "Kinds").c_str(),            0, kPickAll, p.Kinds);
+                if (legacyPicker) {
+                    int rarityFilter = 1;
+                    readInt((pfx + "RarityFilter").c_str(), 0, 1, rarityFilter);
+                    p.Kinds     = KindsFromRarityFilter(rarityFilter, p.MinAffixes);
+                    p.PickCount = 0;
+                }
                 readInt((pfx + "Corruption").c_str(),       0, 2,   p.Corruption);
                 readInt((pfx + "SortBy").c_str(),           0, 4,   p.SortBy);
                 readInt((pfx + "MinRarity").c_str(),        0, 300, p.MinItemRarity);
@@ -434,6 +503,7 @@ struct Config {
                 readInt((pfx + "MaxDrop").c_str(),          0, 800, p.MaxWaystoneDrop);
             }
         }
+        if (legacyPicker) AddMissingCraftingPresets();
         if (ActivePickPreset < 0 || static_cast<size_t>(ActivePickPreset) >= PickPresets.size()) {
             ActivePickPreset = 0;
         }
@@ -500,6 +570,27 @@ struct WaystoneInfo {
     std::string ModsHaystack; // lowercase explicit mods text for per-rule keyword matching
     int       PickRank     = 0;  // 1..N if matched by Map Picker in stash
     int       SortRuleIdx  = -1; // 0..SortRules.size()-1 if matched by Tab Sorter in stash
+};
+
+// The kPick* kind of a waystone, 0 for a unique. An unidentified rare still needs work, so it is not full.
+inline int PickKindOf(const WaystoneInfo& ws) {
+    if (ws.Rarity == 0) return kPickNormal;
+    if (ws.Rarity == 1) return kPickMagic;
+    if (ws.Rarity != 2) return 0;
+    return (ws.IsIdentified && ws.AffixCount >= kFullRareAffixes) ? kPickRareFull : kPickRareOpen;
+}
+
+// What the stash bar shows.
+struct BarInfo {
+    bool        StashOpen = false;
+    int         StashMaps = 0;
+    int         Ready     = 0;
+    int         Corrupted = 0;
+    int         ToCraft   = 0;   // open tab and inventory, as the crafter would run
+    int         ToTake    = 0;
+    int         ToSort    = 0;
+    int         BagFree   = 0;
+    int         KindMatches[kPickKindCount]{}; // stash maps per kind that pass the other picker filters
 };
 
 struct CurrencySlot {
@@ -630,7 +721,7 @@ public:
         m_actionsDone = 0;
         m_stuckAddr = 0;
         m_stuckSameCount = 0;
-        m_status = "Crafting (F8 or Esc to stop)...";
+        m_status = "Crafting (" + Hotkeys::StopKeys() + " to stop)...";
     }
 
     void StartPick() {
@@ -639,8 +730,10 @@ public:
         m_picking = true;
         m_state = State::Idle;
         m_pickedCount = 0;
+        m_pickBagFree = -1;
+        m_pickNoMove  = 0;
         m_pickedAddrs.clear();
-        m_status = "Picking maps (F8 or Esc to stop)...";
+        m_status = "Picking maps (" + Hotkeys::StopKeys() + " to stop)...";
     }
 
     void StartSort() {
@@ -661,8 +754,8 @@ public:
         m_sortToggleOpened = false;
         m_sortFromInventory = m_cfg.SortFromInventory;
         m_status = m_sortFromInventory
-            ? "Sorting inventory (F8 or Esc to stop)..."
-            : "Sorting stash tab (F8 or Esc to stop)...";
+            ? "Sorting inventory (" + Hotkeys::StopKeys() + " to stop)..."
+            : "Sorting stash tab (" + Hotkeys::StopKeys() + " to stop)...";
     }
 
     void Stop(const std::string& reason = "Stopped.") {
@@ -675,30 +768,52 @@ public:
         m_status = reason;
     }
 
+    const std::string& Status() const { return m_status; }
+    void SetStatus(const std::string& text) { m_status = text; }
+
+    // Counts from the latest scan.
+    BarInfo GetBarInfo() const {
+        BarInfo b;
+        b.BagFree = m_bagFreeCells;
+        for (const auto& ws : m_waystones) {
+            if (!ws.NextAction.empty()) ++b.ToCraft;
+            if (ws.SortRuleIdx >= 0)    ++b.ToSort;
+            if (!ws.InStash) continue;
+            ++b.StashMaps;
+            if (ws.IsCorrupted)  ++b.Corrupted;
+            else if (ws.Passed && ws.NextAction.empty()) ++b.Ready;
+            for (int i = 0; i < kPickKindCount; ++i) {
+                if (MatchesPicker(ws, kPickKinds[i].Mask)) ++b.KindMatches[i];
+            }
+        }
+        b.StashOpen = m_stashOpen;
+        b.ToTake    = (std::min)(static_cast<int>(m_pickMatches.size()), m_bagFreeCells);
+        if (m_cfg.PickCount > 0) b.ToTake = (std::min)(b.ToTake, m_cfg.PickCount);
+        return b;
+    }
+
+    // The active loadout's name, with * while the pick list or corruption filter differs from what it saved.
+    std::string LoadoutLabel() const {
+        if (static_cast<size_t>(m_cfg.ActivePickPreset) >= m_cfg.PickPresets.size()) return "(no loadout)";
+        const auto& p = m_cfg.PickPresets[static_cast<size_t>(m_cfg.ActivePickPreset)];
+        const bool changed = p.Kinds != m_cfg.PickKinds || p.Corruption != m_cfg.PickCorruption;
+        return changed ? p.Name + " *" : p.Name;
+    }
+
+    void StepLoadout(const PluginSDK::Context* ctx, int step) {
+        const int n = static_cast<int>(m_cfg.PickPresets.size());
+        if (n > 0) LoadPreset(ctx, ((m_cfg.ActivePickPreset + step) % n + n) % n);
+    }
+
+    void SetPickList(const PluginSDK::Context* ctx, int kinds, int corruption) {
+        m_cfg.PickKinds      = kinds;
+        m_cfg.PickCorruption = corruption;
+        if (ctx) ScanVisible(ctx);
+    }
+
     // Called every frame from DrawUI() while in-game.
     void Tick(const PluginSDK::Context* ctx) {
         if (!ctx) return;
-
-        // Global hotkeys: F6 picks, F7 crafts, F9 sorts (edge-triggered), F8 or Esc stops immediately.
-        const bool f6Down  = (GetAsyncKeyState(VK_F6) & 0x8000) != 0;
-        const bool f7Down  = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
-        const bool f8Down  = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
-        const bool f9Down  = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
-        const bool escDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
-
-        const bool anyActive = m_running || m_picking || m_sorting;
-        if (anyActive && (f8Down || escDown)) {
-            Stop("Emergency stop (hotkey).");
-        } else if (!anyActive && f6Down && !m_prevF6) {
-            StartPick();
-        } else if (!anyActive && f7Down && !m_prevF7) {
-            Start();
-        } else if (!anyActive && f9Down && !m_prevF9) {
-            StartSort();
-        }
-        m_prevF6 = f6Down;
-        m_prevF7 = f7Down;
-        m_prevF9 = f9Down;
 
         const auto now = std::chrono::steady_clock::now();
         // Refresh visible waystone scan every 250ms when idle.
@@ -754,12 +869,20 @@ public:
             m_lastScan = now;
             ScanVisible(ctx);
 
-            if (m_pickedCount >= m_cfg.PickCount) {
+            if (m_cfg.PickCount > 0 && m_pickedCount >= m_cfg.PickCount) {
                 Stop("Picked " + std::to_string(m_pickedCount) + " map(s) into Inventory.");
                 return;
             }
             if (m_bagFreeCells == 0) {
                 Stop("Stopped: Inventory full (" + std::to_string(m_pickedCount) + " picked).");
+                return;
+            }
+
+            // Without a pick limit a refused move must not click through the whole tab.
+            m_pickNoMove  = (m_pickedCount > 0 && m_bagFreeCells == m_pickBagFree) ? m_pickNoMove + 1 : 0;
+            m_pickBagFree = m_bagFreeCells;
+            if (m_pickNoMove >= 4) {
+                Stop("Stopped: maps are not reaching the inventory. Is it full?");
                 return;
             }
 
@@ -775,8 +898,8 @@ public:
                 ++m_pickedCount;
                 ctx->Inventory.Scan(ws.InventoryId);
                 ctx->Inventory.Scan(1);
-                m_status = "Picked " + std::to_string(m_pickedCount) + "/" +
-                           std::to_string(m_cfg.PickCount) + " (T" + std::to_string(ws.Tier) +
+                m_status = "Picked " + std::to_string(m_pickedCount) +
+                           (m_cfg.PickCount > 0 ? "/" + std::to_string(m_cfg.PickCount) : std::string()) + " (T" + std::to_string(ws.Tier) +
                            " R" + std::to_string(ws.ItemRarity) + "%)";
                 m_nextStepAt = now + std::chrono::milliseconds(delayMs + 40);
                 return;
@@ -950,7 +1073,8 @@ public:
     }
 
     // Draws compact badges & borders on visible waystones + floating status pill while running.
-    void DrawOverlay(const PluginSDK::Context* ctx) const {
+    // showBanner is off while the stash bar shows the status itself.
+    void DrawOverlay(const PluginSDK::Context* ctx, bool showBanner) const {
         if (!ctx || (!m_cfg.ShowOverlay && !m_cfg.PickHighlight && !m_running && !m_picking && !m_sorting)) return;
 
         ImDrawList* dl = ImGui::GetBackgroundDrawList();
@@ -996,7 +1120,7 @@ public:
             }
         }
 
-        if (m_running || m_picking || m_sorting) {
+        if (showBanner && (m_running || m_picking || m_sorting)) {
             ImGui::SetNextWindowPos(ImVec2(24.f, 24.f), ImGuiCond_FirstUseEver);
             ImGui::SetNextWindowBgAlpha(0.88f);
             const ImVec4 borderC = m_sorting ? ImVec4(0.75f, 0.45f, 1.0f, 0.95f)
@@ -1010,7 +1134,7 @@ public:
                 ImGui::TextColored(borderC, m_sorting ? "Tab Sorter ACTIVE"
                                           : (m_picking ? "Map Picker ACTIVE" : "Waystone Crafter ACTIVE"));
                 ImGui::SameLine();
-                ImGui::TextDisabled("(F8 / Esc to stop)");
+                ImGui::TextDisabled("(%s to stop)", Hotkeys::StopKeys().c_str());
                 ImGui::TextUnformatted(m_status.c_str());
             }
             ImGui::End();
@@ -1021,15 +1145,15 @@ public:
 
     void DrawSettings(const PluginSDK::Context* ctx) {
         if (ImGui::BeginTabBar("##WaystoneSubTabs")) {
-            if (ImGui::BeginTabItem("Crafter (F7)")) {
+            if (ImGui::BeginTabItem((Hotkeys::Label("Crafter", Hotkeys::Get().Craft) + "###Craft").c_str())) {
                 DrawCrafterSettings(ctx);
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("Map Picker (F6)")) {
+            if (ImGui::BeginTabItem((Hotkeys::Label("Map Picker", Hotkeys::Get().Pick) + "###Pick").c_str())) {
                 DrawPickerSettings(ctx);
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("Tab Sorter (F9)")) {
+            if (ImGui::BeginTabItem((Hotkeys::Label("Tab Sorter", Hotkeys::Get().Sort) + "###Sort").c_str())) {
                 DrawSorterSettings(ctx);
                 ImGui::EndTabItem();
             }
@@ -1059,10 +1183,11 @@ public:
         if (CardUi::BeginCard("##SortTop", "Stash Tab Sorter",
                 "Top-to-bottom priority (first enabled match wins). Works with top tabs, folder tabs, and Map Stash sub-tabs.")) {
             if (!IsRunning()) {
-                const char* sortBtnLbl = m_cfg.SortFromInventory ? "Sort Inventory (F9)" : "Sort Current Tab (F9)";
-                if (CardUi::PrimaryButton(sortBtnLbl)) StartSort();
+                const std::string sortBtnLbl = Hotkeys::Label(m_cfg.SortFromInventory ? "Sort Inventory" : "Sort Current Tab",
+                                                              Hotkeys::Get().Sort);
+                if (CardUi::PrimaryButton(sortBtnLbl.c_str())) StartSort();
             } else {
-                if (CardUi::DangerButton("STOP (F8 / Esc)")) Stop("Stopped by button.");
+                if (CardUi::DangerButton(("STOP (" + Hotkeys::StopKeys() + ")").c_str())) Stop("Stopped by button.");
             }
             ImGui::SameLine();
             if (ImGui::Button("Rescan##sort") && ctx) {
@@ -1215,9 +1340,9 @@ public:
 
     void DrawPickerSettings(const PluginSDK::Context* ctx) {
         if (!m_picking && !m_running) {
-            if (CardUi::PrimaryButton("Pick Matching Maps (F6)")) StartPick();
+            if (CardUi::PrimaryButton(Hotkeys::Label("Pick Matching Maps", Hotkeys::Get().Pick).c_str())) StartPick();
         } else {
-            if (CardUi::DangerButton("STOP (F8 / Esc)")) Stop("Stopped by button.");
+            if (CardUi::DangerButton(("STOP (" + Hotkeys::StopKeys() + ")").c_str())) Stop("Stopped by button.");
         }
         ImGui::SameLine();
         if (ImGui::Button("Rescan Stash") && ctx) {
@@ -1245,11 +1370,7 @@ public:
                 for (size_t i = 0; i < m_cfg.PickPresets.size(); ++i) {
                     const bool sel = (m_cfg.ActivePickPreset == static_cast<int>(i));
                     if (ImGui::Selectable(m_cfg.PickPresets[i].Name.c_str(), sel)) {
-                        m_cfg.ApplyPickPreset(static_cast<int>(i));
-                        std::snprintf(m_skipBuf, sizeof(m_skipBuf), "%s", m_cfg.PickSkipMods.c_str());
-                        std::snprintf(m_presetNameBuf, sizeof(m_presetNameBuf), "%s", m_cfg.PickPresets[i].Name.c_str());
-                        m_status = "Loaded loadout: " + m_cfg.PickPresets[i].Name;
-                        if (ctx) ScanVisible(ctx);
+                        LoadPreset(ctx, static_cast<int>(i));
                     }
                     if (sel) ImGui::SetItemDefaultFocus();
                 }
@@ -1300,11 +1421,13 @@ public:
             ImGui::Separator();
             ImGui::Checkbox("Highlight matching stash maps (Cyan #1, #2...)", &m_cfg.PickHighlight);
             CardUi::RowLabel("Pick count", 105.f);
-            ImGui::SliderInt("##pCount", &m_cfg.PickCount, 1, 12, "%d map(s)");
+            ImGui::SliderInt("##pCount", &m_cfg.PickCount, 0, 60, m_cfg.PickCount == 0 ? "Until inventory is full" : "%d map(s)");
 
-            const char* rarItems[] = { "Any", "Rare only" };
-            CardUi::RowLabel("Rarity", 105.f);
-            ImGui::Combo("##pickRar", &m_cfg.PickRarityFilter, rarItems, 2);
+            for (int i = 0; i < kPickKindCount; ++i) {
+                if (i % 2 == 0) CardUi::RowLabel(i == 0 ? "Pick list" : "", 105.f);
+                else            ImGui::SameLine(250.f);
+                ImGui::CheckboxFlags(kPickKinds[i].Name, &m_cfg.PickKinds, kPickKinds[i].Mask);
+            }
 
             const char* corrItems[] = { "Any", "Corrupted only", "Not corrupted" };
             CardUi::RowLabel("Corruption", 105.f);
@@ -1338,7 +1461,7 @@ public:
         cols.NextColumn();
 
         if (CardUi::BeginCard("##PickFilters", "Min / Max Filters",
-                "Drag or double-click to type. Set Max to 0 for Any.")) {
+                "Drag or double-click to type. Set Max to 0 for Any. Explicit Mods applies to rare maps only.")) {
             DrawMinMaxRow("Tier",           "p_tier", m_cfg.PickMinTier,          m_cfg.PickMaxTier,          1, 16,  "T%d",  "T%d");
             DrawMinMaxRow("Explicit Mods",  "p_mods", m_cfg.PickMinAffixes,       m_cfg.PickMaxAffixes,       0, 8,   "%d",   "%d");
             DrawMinMaxRow("Item Rarity",    "p_rar",  m_cfg.PickMinItemRarity,    m_cfg.PickMaxItemRarity,    0, 300, "%d%%", "%d%%");
@@ -1381,9 +1504,9 @@ public:
 
     void DrawCrafterSettings(const PluginSDK::Context* ctx) {
         if (!m_running) {
-            if (CardUi::PrimaryButton("Start Crafting (F7)")) Start();
+            if (CardUi::PrimaryButton(Hotkeys::Label("Start Crafting", Hotkeys::Get().Craft).c_str())) Start();
         } else {
-            if (CardUi::DangerButton("STOP (F8 / Esc)")) Stop("Stopped by button.");
+            if (CardUi::DangerButton(("STOP (" + Hotkeys::StopKeys() + ")").c_str())) Stop("Stopped by button.");
         }
         ImGui::SameLine();
         if (ImGui::Button("Rescan Now") && ctx) {
@@ -1514,6 +1637,14 @@ public:
     }
 
 private:
+    void LoadPreset(const PluginSDK::Context* ctx, int idx) {
+        m_cfg.ApplyPickPreset(idx);
+        std::snprintf(m_skipBuf, sizeof(m_skipBuf), "%s", m_cfg.PickSkipMods.c_str());
+        std::snprintf(m_presetNameBuf, sizeof(m_presetNameBuf), "%s", m_cfg.PickPresets[static_cast<size_t>(idx)].Name.c_str());
+        m_status = "Loaded loadout: " + m_cfg.PickPresets[static_cast<size_t>(idx)].Name;
+        if (ctx) ScanVisible(ctx);
+    }
+
     static const char* ShortCurrencyTag(const std::string& name) {
         if (name == "Scroll of Wisdom")     return "ID";
         if (name == "Orb of Alchemy")       return "ALCH";
@@ -1598,14 +1729,19 @@ private:
         return nullptr;
     }
 
-    bool MatchesPicker(const WaystoneInfo& ws) const {
-        if (!ws.InStash || !ws.IsIdentified) return false;
+    bool MatchesPicker(const WaystoneInfo& ws, int kinds) const {
+        const int kind = PickKindOf(ws);
+        if (!ws.InStash || (kind & kinds) == 0) return false;
+        // The mods of an unidentified map cannot be checked, so it only passes when no mod filter is set.
+        if (kind != kPickNormal && !ws.IsIdentified &&
+            (m_cfg.PickMinAffixes > 0 || !m_cfg.PickSkipMods.empty())) return false;
         if (ws.HasBadMod) return false;
         if (ws.Tier > 0 && ws.Tier < m_cfg.PickMinTier) return false;
         if (m_cfg.PickMaxTier > 0 && ws.Tier > 0 && ws.Tier > m_cfg.PickMaxTier) return false;
-        if (ws.AffixCount < m_cfg.PickMinAffixes) return false;
-        if (m_cfg.PickMaxAffixes > 0 && ws.AffixCount > m_cfg.PickMaxAffixes) return false;
-        if (m_cfg.PickRarityFilter == 1 && ws.Rarity != 2) return false;
+        if ((kind & kPickRare) != 0) {
+            if (ws.AffixCount < m_cfg.PickMinAffixes) return false;
+            if (m_cfg.PickMaxAffixes > 0 && ws.AffixCount > m_cfg.PickMaxAffixes) return false;
+        }
         if (m_cfg.PickCorruption == 1 && !ws.IsCorrupted) return false;
         if (m_cfg.PickCorruption == 2 && ws.IsCorrupted) return false;
         if (m_cfg.PickMinItemRarity    > 0 && ws.ItemRarity    < m_cfg.PickMinItemRarity)    return false;
@@ -2052,10 +2188,12 @@ private:
         m_diagRawItems = 0;
         m_diagRectItems = 0;
         m_bagFreeCells = 0;
+        m_stashOpen = false;
 
         if (ctx->Game.HasStashTabs()) {
             const auto tabs = ctx->Game.EnumerateStashTabs(PluginSDK::StashDomain::Own);
             if (tabs.IsOpen()) {
+                m_stashOpen = true;
                 for (const auto& t : tabs.Tabs) {
                     if (!t.Name.empty()) {
                         m_stashTabNames.push_back(t.Name);
@@ -2208,7 +2346,7 @@ private:
         // Build ranked Map Picker match list (stash only) and tag PickRank back onto m_waystones.
         std::vector<size_t> matchIdx;
         for (size_t i = 0; i < m_waystones.size(); ++i) {
-            if (MatchesPicker(m_waystones[i])) matchIdx.push_back(i);
+            if (MatchesPicker(m_waystones[i], m_cfg.PickKinds)) matchIdx.push_back(i);
         }
         std::sort(matchIdx.begin(), matchIdx.end(), [&](size_t ia, size_t ib) {
             const auto& a = m_waystones[ia];
@@ -2241,9 +2379,6 @@ private:
     bool                                  m_running = false;
     bool                                  m_picking = false;
     bool                                  m_sorting = false;
-    bool                                  m_prevF6  = false;
-    bool                                  m_prevF7  = false;
-    bool                                  m_prevF9  = false;
     State                                 m_state   = State::Idle;
     SortState                             m_sortState = SortState::Pull;
     std::chrono::steady_clock::time_point m_lastScan{};
@@ -2281,7 +2416,10 @@ private:
     int                                   m_stuckAffixes = -1;
     int                                   m_stuckSameCount = 0;
     int                                   m_pickedCount = 0;
+    int                                   m_pickBagFree = -1; // free cells at the previous pick
+    int                                   m_pickNoMove = 0;   // picks in a row that did not reach the bag
     int                                   m_bagFreeCells = 0;
+    bool                                  m_stashOpen = false;
     int                                   m_diagInvs = 0;
     int                                   m_diagRawItems = 0;
     int                                   m_diagRectItems = 0;

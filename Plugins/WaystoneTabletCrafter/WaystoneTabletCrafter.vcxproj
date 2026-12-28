@@ -96,6 +96,8 @@
     <ClInclude Include="TabletCrafter.h" />
     <ClInclude Include="InputHumanizer.h" />
     <ClInclude Include="CardUi.h" />
+    <ClInclude Include="Hotkeys.h" />
+    <ClInclude Include="StashBar.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
