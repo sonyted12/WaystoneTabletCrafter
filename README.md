@@ -1,0 +1,65 @@
+# Waystone & Tablet Crafter
+
+A POE2Fixer plugin (Plugin SDK v6) that crafts waystones and precursor tablets with the currency you have in your inventory or open stash tab.
+
+## Features
+
+**Waystone Crafter**
+
+- Crafter: identify, upgrade and fill waystones, reroll with Chaos until your map-stat minimums are met, optional Omen and Vaal finish.
+- Map Picker: moves matching maps from the stash to your inventory, with saved loadouts and a bad-mod skip list.
+- Stash Tab Sorter: moves waystones into tabs or folders by rules you define.
+
+**Tablet Crafter**
+
+- One profile per tablet type (Ritual, Breach, Delirium, Expedition, Irradiated, Overseer, Abyss, Temple).
+- Target mod checklist, with HIT borders on matching tablets.
+- Transmutation, Augmentation, Alchemy, Regal and Exalted steps, each switchable per profile.
+
+The mod list comes from `Resources\mod_categories\Tablet.json` in the POE2Fixer folder. The plugin makes no web requests.
+
+## Hotkeys
+
+| Key | Action |
+|---|---|
+| F6 | Pick matching maps |
+| F7 | Start waystone crafting |
+| F9 | Start the stash tab sorter |
+| F10 | Start tablet crafting |
+| F8 or Esc | Stop |
+
+Crafting also stops when the game window loses focus.
+
+## Install
+
+1. Download `WaystoneTabletCrafter.zip` from [Releases](https://github.com/sonyted12/WaystoneTabletCrafter/releases/latest).
+2. Extract it into the POE2Fixer folder. The DLL ends up in `Plugins\WaystoneTabletCrafter\`.
+3. Restart POE2Fixer and enable the plugin in the Plugins tab.
+
+### Moving from MeMyself
+
+Turn off **Waystone Crafter** and **Tablet Crafter** in MeMyself's Modules tab first. Both plugins use the same hotkeys and would click at the same time.
+
+To keep your settings, copy these from `Plugins\MeMyself\config\` to `Plugins\WaystoneTabletCrafter\config\` before you enable the plugin:
+
+- `settings.json`
+- `waystone_crafter.json`
+- `tablet_crafter.json`
+
+An old `tablet_crafter.json` may contain your POESESSID. This plugin ignores it, and drops it from the file the next time it saves. Do not share the old file.
+
+## Build
+
+Needs Visual Studio 2022 with "Desktop development with C++" (MSVC v143).
+
+Open `WaystoneTabletCrafter.sln` and build **Release | x64**, or build and install in one step:
+
+```powershell
+.\build_and_install.ps1 -TargetRoot 'D:\path\to\POE2Fixer'
+```
+
+The DLL is written to `x64\Release\Plugins\WaystoneTabletCrafter\`.
+
+### Releases
+
+GitHub Actions builds every push to `main`. To publish a new version, raise the version in `POEFIXER_PLUGIN_INFO` (`Plugins/WaystoneTabletCrafter/WaystoneTabletCrafter.cpp`), add a section for it to `Plugins/WaystoneTabletCrafter/CHANGELOG.md`, and push. The release and its notes are created automatically.
