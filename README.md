@@ -7,7 +7,7 @@ A POE2Fixer plugin (Plugin SDK v6) that crafts waystones and precursor tablets w
 **Waystone Crafter**
 
 - Crafter: identify, upgrade and fill waystones, reroll with Chaos until your map-stat minimums are met, optional Omen and Vaal finish.
-- Map Picker: moves matching maps from the stash to your inventory, with saved loadouts and a bad-mod skip list.
+- Map Picker: moves matching maps from the stash until your inventory is full, with a pick list (Normal, Magic, Rare not full, Rare full), saved loadouts and a bad-mod skip list.
 - Stash Tab Sorter: moves waystones into tabs or folders by rules you define.
 
 **Tablet Crafter**
@@ -16,9 +16,17 @@ A POE2Fixer plugin (Plugin SDK v6) that crafts waystones and precursor tablets w
 - Target mod checklist, with HIT borders on matching tablets.
 - Transmutation, Augmentation, Alchemy, Regal and Exalted steps, each switchable per profile.
 
+**Stash bar**
+
+- Craft, Take, Sort and Stop buttons under the stash grid. It shows while the stash is open and the open tab has maps.
+- Drag it to move it, drag its bottom-right corner to resize it, and use - to minimize it.
+- A run pauses while your mouse is on the bar, so that you can click Stop.
+
 The mod list comes from `Resources\mod_categories\Tablet.json` in the POE2Fixer folder. The plugin makes no web requests.
 
 ## Hotkeys
+
+These are the defaults. Change them in the General tab.
 
 | Key | Action |
 |---|---|
@@ -26,7 +34,7 @@ The mod list comes from `Resources\mod_categories\Tablet.json` in the POE2Fixer 
 | F7 | Start waystone crafting |
 | F9 | Start the stash tab sorter |
 | F10 | Start tablet crafting |
-| F8 or Esc | Stop |
+| F8 | Stop (Esc always stops too) |
 
 Crafting also stops when the game window loses focus.
 

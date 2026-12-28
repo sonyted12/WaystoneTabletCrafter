@@ -3,7 +3,7 @@
 // In-game Precursor Tablet Crafter module (POEFixer SDK v6).
 // Loads all 13 prefixes & 73 suffixes at runtime from Resources/mod_categories/Tablet.json,
 // matches rolled tablet mods by hash32 / id / statKey, highlights hits on screen, and
-// upgrades/fills tablets (Transmute/Aug/Alch/Regal/Exalt up to 4 mods) with F10 Start / F8 or Esc Stop.
+// upgrades/fills tablets (Transmute/Aug/Alch/Regal/Exalt up to 4 mods). The plugin starts and stops it (hotkeys).
 
 #pragma once
 
@@ -381,7 +381,7 @@ public:
         m_actionsDone = 0;
         m_stuckAddr = 0;
         m_stuckSameCount = 0;
-        m_status = "Crafting tablets (F8 or Esc to stop)...";
+        m_status = "Crafting tablets (" + Hotkeys::StopKeys() + " to stop)...";
     }
 
     void Stop(const std::string& reason = "Stopped.") {
@@ -393,18 +393,6 @@ public:
 
     void Tick(const PluginSDK::Context* ctx) {
         if (!ctx) return;
-
-        // F10 starts Tablet Crafter; F8 or Esc stops immediately.
-        const bool f10Down = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
-        const bool f8Down  = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
-        const bool escDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
-
-        if (m_running && (f8Down || escDown)) {
-            Stop("Emergency stop (hotkey).");
-        } else if (!m_running && f10Down && !m_prevF10) {
-            Start();
-        }
-        m_prevF10 = f10Down;
 
         const auto now = std::chrono::steady_clock::now();
         if (!m_running) {
@@ -552,7 +540,7 @@ public:
                              ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings)) {
                 ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.55f, 1.0f), "Tablet Crafter ACTIVE");
                 ImGui::SameLine();
-                ImGui::TextDisabled("(F8 / Esc to stop)");
+                ImGui::TextDisabled("(%s to stop)", Hotkeys::StopKeys().c_str());
                 ImGui::TextUnformatted(m_status.c_str());
             }
             ImGui::End();
@@ -563,9 +551,9 @@ public:
 
     void DrawSettings(const PluginSDK::Context* ctx) {
         if (!m_running) {
-            if (CardUi::PrimaryButton("Start Tablet Craft (F10)")) Start();
+            if (CardUi::PrimaryButton(Hotkeys::Label("Start Tablet Craft", Hotkeys::Get().Tablet).c_str())) Start();
         } else {
-            if (CardUi::DangerButton("STOP (F8 / Esc)")) Stop("Stopped by button.");
+            if (CardUi::DangerButton(("STOP (" + Hotkeys::StopKeys() + ")").c_str())) Stop("Stopped by button.");
         }
         ImGui::SameLine();
         if (ImGui::Button("Rescan##tab") && ctx) {
@@ -873,7 +861,6 @@ private:
     std::filesystem::path                 m_pluginDir;
     std::vector<ModDef>                   m_catalog;
     bool                                  m_running = false;
-    bool                                  m_prevF10 = false;
     State                                 m_state   = State::Idle;
     std::chrono::steady_clock::time_point m_lastScan{};
     std::chrono::steady_clock::time_point m_nextStepAt{};
