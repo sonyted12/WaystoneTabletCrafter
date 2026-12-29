@@ -236,9 +236,13 @@ struct BarInfo {
     int  Hits       = 0;
     int  Corrupted  = 0;
     int  ToCraft    = 0;   // open tab and inventory, as the crafter would run
+    int  BagToCraft    = 0; // inventory alone, also while it is switched off
+    int  StashToCraft  = 0; // open tab alone, also while it is switched off
+    int  AllBagToCraft = 0; // BagToCraft for every type
     int  ToTake     = 0;
     int  HitMatches = 0;   // what Take finds with "Only hits" on
     int  BagFree    = 0;
+    WaystoneCrafter::OrbStock Orbs;
     int  KindMatches[WaystoneCrafter::kPickKindCount]{}; // stash tablets per kind, hit or not
 };
 
@@ -418,8 +422,12 @@ public:
         b.StashOpen  = m_stashOpen;
         b.AllTablets = m_stashTablets;
         b.BagFree    = m_bagFreeCells;
+        b.BagToCraft    = m_bagToCraft;
+        b.StashToCraft  = m_stashToCraft;
+        b.AllBagToCraft = m_allBagToCraft;
+        b.Orbs          = m_orbs;
         for (const auto& t : m_tablets) {
-            if (!t.NextAction.empty()) ++b.ToCraft;
+            if (!t.NextAction.empty()) { ++b.ToCraft; b.Orbs.Need(t.NextAction); }
             if (!t.InStash) continue;
             ++b.Tablets;
             if (t.TargetHit)   ++b.Hits;
@@ -438,6 +446,12 @@ public:
         constexpr int n = kTabletProfileCount + 1;
         m_cfg.TabletTypeFilter = ((m_cfg.TabletTypeFilter + step) % n + n) % n;
         if (m_cfg.TabletTypeFilter > 0) m_cfg.EditProfileIdx = m_cfg.TabletTypeFilter - 1;
+        if (ctx) ScanVisible(ctx);
+    }
+
+    void SetCraftFrom(const PluginSDK::Context* ctx, bool inventory, bool openStash) {
+        m_cfg.CraftInventory = inventory;
+        m_cfg.CraftOpenStash = openStash;
         if (ctx) ScanVisible(ctx);
     }
 
@@ -904,6 +918,8 @@ private:
         m_currencies.clear();
         m_stashTablets = 0;
         m_bagFreeCells = 0;
+        m_bagToCraft = m_stashToCraft = m_allBagToCraft = 0;
+        m_orbs = {};
         m_stashOpen    = ctx->Game.HasStashTabs() &&
                          ctx->Game.EnumerateStashTabs(PluginSDK::StashDomain::Own).IsOpen();
 
@@ -943,6 +959,11 @@ private:
                     cs.CenterY     = sy + sh * 0.5f;
                     cs.StackCount  = (it.StackCount > 0) ? it.StackCount : 1;
                     cs.Name        = it.BaseTypeName;
+                    const int orb = WaystoneCrafter::CraftOrbIndex(cs.Name);
+                    if (orb >= 0) {
+                        m_orbs.Count[orb] += cs.StackCount;
+                        m_orbs.InStash     = m_orbs.InStash || isStash;
+                    }
                     m_currencies.push_back(std::move(cs));
                 }
             }
@@ -954,15 +975,15 @@ private:
             const bool isBag   = WaystoneCrafter::IsPlayerBackpack(inv.InventoryId, invName);
             const bool isStash = WaystoneCrafter::IsOpenStash(inv.InventoryId, invName, inv.TotalBoxesX, inv.TotalBoxesY);
             if (!isBag && !isStash) continue;
-            if (isBag && !m_cfg.CraftInventory) continue;
-            const bool forCraft = isBag || m_cfg.CraftOpenStash;
+            const bool forCraft = isBag ? m_cfg.CraftInventory : m_cfg.CraftOpenStash;
 
             for (const auto& it : inv.Items) {
                 float sx = 0.f, sy = 0.f, sw = 0.f, sh = 0.f;
                 if (!WaystoneCrafter::ResolveItemRect(inv, it, sx, sy, sw, sh)) continue;
                 if (!IsTabletItem(it)) continue;
                 if (isStash) ++m_stashTablets;
-                if (!MatchesTabletType(it, m_cfg.TabletTypeFilter)) continue;
+                const bool typeMatches = MatchesTabletType(it, m_cfg.TabletTypeFilter);
+                if (isStash && !typeMatches) continue;
 
                 TabletInfo t;
                 t.Address      = it.Address;
@@ -1001,7 +1022,16 @@ private:
                     }
                 }
 
-                if (forCraft) t.NextAction = DecideNextAction(t, pr);
+                t.NextAction = DecideNextAction(t, pr);
+                const int toCraft = t.NextAction.empty() ? 0 : 1;
+                if (isBag) m_allBagToCraft += toCraft;
+                if (!typeMatches) continue;
+                (isBag ? m_bagToCraft : m_stashToCraft) += toCraft;
+                if (!forCraft) {
+                    // Counted for the stash bar, but not crafted.
+                    t.NextAction.clear();
+                    if (isBag) continue;
+                }
                 m_tablets.push_back(std::move(t));
             }
         }
@@ -1030,6 +1060,10 @@ private:
     bool                                  m_stashOpen    = false;
     int                                   m_stashTablets = 0;
     int                                   m_bagFreeCells = 0;
+    int                                   m_bagToCraft    = 0; // the counts of BarInfo
+    int                                   m_stashToCraft  = 0;
+    int                                   m_allBagToCraft = 0;
+    WaystoneCrafter::OrbStock             m_orbs;
     int                                   m_takenCount   = 0;
     int                                   m_takeBagFree  = -1; // free cells at the previous take
     int                                   m_takeNoMove   = 0;  // takes in a row that did not reach the bag

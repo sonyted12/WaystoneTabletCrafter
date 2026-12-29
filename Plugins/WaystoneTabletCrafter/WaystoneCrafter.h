@@ -55,6 +55,43 @@ inline constexpr PickKind kPickKinds[] = {
 };
 constexpr int kPickKindCount = 4;
 
+// The currency the crafters use, in the order the waystone crafter works through it.
+struct CraftOrb {
+    const char* Name;
+    const char* Short;
+    bool        ForTablets;
+};
+inline constexpr CraftOrb kCraftOrbs[] = {
+    { "Scroll of Wisdom",     "Wisdom",        false },
+    { "Orb of Alchemy",       "Alchemy",       true },
+    { "Orb of Transmutation", "Transmutation", true },
+    { "Orb of Augmentation",  "Augmentation",  true },
+    { "Regal Orb",            "Regal",         true },
+    { "Exalted Orb",          "Exalted",       true },
+    { "Chaos Orb",            "Chaos",         false },
+    { "Vaal Orb",             "Vaal",          false },
+};
+constexpr int kCraftOrbCount = 8;
+
+inline int CraftOrbIndex(const std::string& name) {
+    for (int i = 0; i < kCraftOrbCount; ++i) {
+        if (name == kCraftOrbs[i].Name) return i;
+    }
+    return -1;
+}
+
+// Craft currency in the inventory and the open stash tab.
+struct OrbStock {
+    int  Count[kCraftOrbCount]{};
+    bool Needed[kCraftOrbCount]{};  // the next step of an item to craft
+    bool InStash = false;           // the open tab holds some
+
+    void Need(const std::string& action) {
+        const int i = CraftOrbIndex(action);
+        if (i >= 0) Needed[i] = true;
+    }
+};
+
 struct PickPreset {
     std::string Name             = "Default";
     int         PickCount        = 0;   // 0 = no limit: until the inventory is full
@@ -587,8 +624,11 @@ struct BarInfo {
     int         Ready     = 0;
     int         Corrupted = 0;
     int         ToCraft   = 0;   // open tab and inventory, as the crafter would run
+    int         BagToCraft   = 0; // inventory alone, also while it is switched off
+    int         StashToCraft = 0; // open tab alone, also while it is switched off
     int         ToTake    = 0;
     int         ToSort    = 0;
+    OrbStock    Orbs;
     int         BagFree   = 0;
     int         KindMatches[kPickKindCount]{}; // stash maps per kind that pass the other picker filters
 };
@@ -774,14 +814,17 @@ public:
     // Counts from the latest scan.
     BarInfo GetBarInfo() const {
         BarInfo b;
-        b.BagFree = m_bagFreeCells;
+        b.BagFree      = m_bagFreeCells;
+        b.Ready        = m_stashReady;
+        b.BagToCraft   = m_bagToCraft;
+        b.StashToCraft = m_stashToCraft;
+        b.Orbs         = m_orbs;
         for (const auto& ws : m_waystones) {
-            if (!ws.NextAction.empty()) ++b.ToCraft;
+            if (!ws.NextAction.empty()) { ++b.ToCraft; b.Orbs.Need(ws.NextAction); }
             if (ws.SortRuleIdx >= 0)    ++b.ToSort;
             if (!ws.InStash) continue;
             ++b.StashMaps;
-            if (ws.IsCorrupted)  ++b.Corrupted;
-            else if (ws.Passed && ws.NextAction.empty()) ++b.Ready;
+            if (ws.IsCorrupted) ++b.Corrupted;
             for (int i = 0; i < kPickKindCount; ++i) {
                 if (MatchesPicker(ws, kPickKinds[i].Mask)) ++b.KindMatches[i];
             }
@@ -808,6 +851,12 @@ public:
     void SetPickList(const PluginSDK::Context* ctx, int kinds, int corruption) {
         m_cfg.PickKinds      = kinds;
         m_cfg.PickCorruption = corruption;
+        if (ctx) ScanVisible(ctx);
+    }
+
+    void SetCraftFrom(const PluginSDK::Context* ctx, bool inventory, bool openStash) {
+        m_cfg.CraftInventory = inventory;
+        m_cfg.CraftOpenStash = openStash;
         if (ctx) ScanVisible(ctx);
     }
 
@@ -974,22 +1023,11 @@ public:
         m_lastScan = now;
         ScanVisible(ctx);
 
-        static const char* kBatchOrder[] = {
-            "Scroll of Wisdom",
-            "Orb of Alchemy",
-            "Orb of Transmutation",
-            "Orb of Augmentation",
-            "Regal Orb",
-            "Exalted Orb",
-            "Chaos Orb",
-            "Vaal Orb"
-        };
-
         std::string batchCurr;
-        for (const char* cname : kBatchOrder) {
+        for (const auto& orb : kCraftOrbs) {
             for (const auto& ws : m_waystones) {
-                if (ws.NextAction == cname) {
-                    batchCurr = cname;
+                if (ws.NextAction == orb.Name) {
+                    batchCurr = orb.Name;
                     break;
                 }
             }
@@ -2189,6 +2227,8 @@ private:
         m_diagRectItems = 0;
         m_bagFreeCells = 0;
         m_stashOpen = false;
+        m_bagToCraft = m_stashToCraft = m_stashReady = 0;
+        m_orbs = {};
 
         if (ctx->Game.HasStashTabs()) {
             const auto tabs = ctx->Game.EnumerateStashTabs(PluginSDK::StashDomain::Own);
@@ -2249,6 +2289,11 @@ private:
                     cs.CenterY     = sy + sh * 0.5f;
                     cs.StackCount  = (it.StackCount > 0) ? it.StackCount : 1;
                     cs.Name        = it.BaseTypeName;
+                    const int orb = CraftOrbIndex(cs.Name);
+                    if (orb >= 0) {
+                        m_orbs.Count[orb] += cs.StackCount;
+                        m_orbs.InStash     = m_orbs.InStash || isStash;
+                    }
                     m_currencies.push_back(std::move(cs));
                 }
             }
@@ -2260,7 +2305,6 @@ private:
             const bool isBag   = IsPlayerBackpack(inv.InventoryId, invName);
             const bool isStash = IsOpenStash(inv.InventoryId, invName, inv.TotalBoxesX, inv.TotalBoxesY);
             if (!isBag && !isStash) continue;
-            if (isBag && !m_cfg.CraftInventory && !m_cfg.SortFromInventory) continue;
 
             for (const auto& it : inv.Items) {
                 float sx = 0.f, sy = 0.f, sw = 0.f, sh = 0.f;
@@ -2268,11 +2312,11 @@ private:
                 if (!IsWaystoneItem(it)) continue;
 
                 const int tier = ParseWaystoneTier(it.BaseTypeName);
-                const bool forCraft = (isStash ? m_cfg.CraftOpenStash : m_cfg.CraftInventory) &&
-                                      (tier == 0 || tier >= m_cfg.MinTier);
+                const bool inTier   = tier == 0 || tier >= m_cfg.MinTier;
+                const bool forCraft = (isStash ? m_cfg.CraftOpenStash : m_cfg.CraftInventory) && inTier;
                 const bool forSortTools = m_cfg.SortFromInventory ? isBag : isStash;
                 const bool forStashTools = isStash || forSortTools;
-                if (!forCraft && !forStashTools) continue;
+                if (!inTier && !forStashTools) continue;
 
                 WaystoneInfo ws;
                 ws.Address      = it.Address;
@@ -2325,9 +2369,17 @@ private:
                     else if (k == kStatWaystoneDropChance) ws.WaystoneDrop = v;
                 }
 
-                if (forCraft) {
+                if (inTier) {
                     ws.Passed     = (ws.Rarity == 2 && ws.AffixCount >= m_cfg.TargetAffixes && PassesThresholds(ws));
                     ws.NextAction = DecideNextAction(ws);
+                    if (!ws.NextAction.empty())                           ++(isStash ? m_stashToCraft : m_bagToCraft);
+                    else if (isStash && ws.Passed && !ws.IsCorrupted)     ++m_stashReady;
+                }
+                if (!forCraft) {
+                    // Counted for the stash bar, but not crafted.
+                    ws.Passed = false;
+                    ws.NextAction.clear();
+                    if (!forStashTools) continue;
                 }
                 if (forSortTools) {
                     ws.SortRuleIdx = FindSortRule(ws);
@@ -2416,6 +2468,10 @@ private:
     int                                   m_stuckAffixes = -1;
     int                                   m_stuckSameCount = 0;
     int                                   m_pickedCount = 0;
+    int                                   m_bagToCraft   = 0; // the counts of BarInfo
+    int                                   m_stashToCraft = 0;
+    int                                   m_stashReady   = 0;
+    OrbStock                              m_orbs;
     int                                   m_pickBagFree = -1; // free cells at the previous pick
     int                                   m_pickNoMove = 0;   // picks in a row that did not reach the bag
     int                                   m_bagFreeCells = 0;

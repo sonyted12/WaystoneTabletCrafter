@@ -1,7 +1,8 @@
 // File: Plugins/WaystoneTabletCrafter/StashBar.h
 //
 // The clickable bar under the stash grid. It shows while the stash is open and the open tab holds
-// waystones or tablets. When it holds both, a switch chooses which of them the bar is for. The overlay takes the mouse only while the cursor is on the bar, and never while a
+// waystones or tablets, or while the tab holds craft currency and the inventory has something to craft.
+// With both waystones and tablets, a switch chooses which of them the bar is for. The overlay takes the mouse only while the cursor is on the bar, and never while a
 // crafter is sending a click, so the game gets every other click.
 
 #pragma once
@@ -56,6 +57,17 @@ struct Source {
 
     bool HasMaps() const    { return MapInfo.StashOpen && MapInfo.StashMaps > 0; }
     bool HasTablets() const { return TabletInfo.StashOpen && TabletInfo.AllTablets > 0; }
+
+    // A tab with currency only: the bar crafts what is in the inventory.
+    bool CurrencyTab() const {
+        return !HasMaps() && !HasTablets() && (MapInfo.Orbs.InStash || TabletInfo.Orbs.InStash);
+    }
+    bool OfferMaps() const {
+        return HasMaps() || (CurrencyTab() && MapInfo.StashOpen && MapInfo.BagToCraft > 0);
+    }
+    bool OfferTablets() const {
+        return HasTablets() || (CurrencyTab() && TabletInfo.StashOpen && TabletInfo.AllBagToCraft > 0);
+    }
 };
 
 class Bar {
@@ -87,9 +99,9 @@ public:
         if (!m_cfg.Show) return Mode::Hidden;
         if (src.Maps.IsRunning())    return src.MapInfo.StashOpen ? Mode::Maps : Mode::Hidden;
         if (src.Tablets.IsRunning()) return src.TabletInfo.StashOpen ? Mode::Tablets : Mode::Hidden;
-        if (src.HasMaps() && src.HasTablets()) return m_cfg.Tablets ? Mode::Tablets : Mode::Maps;
-        if (src.HasTablets()) return Mode::Tablets;
-        return src.HasMaps() ? Mode::Maps : Mode::Hidden;
+        if (src.OfferMaps() && src.OfferTablets()) return m_cfg.Tablets ? Mode::Tablets : Mode::Maps;
+        if (src.OfferTablets()) return Mode::Tablets;
+        return src.OfferMaps() ? Mode::Maps : Mode::Hidden;
     }
 
     void Hide() {
@@ -136,6 +148,7 @@ public:
             ImGui::SetWindowFontScale(scale);
             if (running)               action = DrawRunning(tablets ? src.Tablets.Status() : src.Maps.Status(), changed);
             else if (m_cfg.Minimized)  DrawMinimized(tablets, src, changed);
+            else if (src.CurrencyTab()) action = DrawCurrencyTab(ctx, tablets, src, changed);
             else if (tablets)          action = DrawTablets(ctx, src, changed);
             else                       action = DrawMaps(ctx, src, changed);
             m_pos  = ImGui::GetWindowPos();
@@ -199,8 +212,9 @@ private:
     void DrawMinimized(bool tablets, const Source& src, bool& changed) {
         const int toCraft = tablets ? src.TabletInfo.ToCraft : src.MapInfo.ToCraft;
         ImGui::AlignTextToFramePadding();
-        if (tablets) ImGui::Text("Tablets %d", src.TabletInfo.Tablets);
-        else         ImGui::Text("Maps %d", src.MapInfo.StashMaps);
+        if (src.CurrencyTab()) ImGui::TextUnformatted(tablets ? "Tablets in inventory" : "Maps in inventory");
+        else if (tablets)      ImGui::Text("Tablets %d", src.TabletInfo.Tablets);
+        else                   ImGui::Text("Maps %d", src.MapInfo.StashMaps);
         if (toCraft > 0) {
             ImGui::SameLine();
             ImGui::TextColored(CardUi::kAccentAmber, "%d to craft", toCraft);
@@ -212,33 +226,122 @@ private:
         MinimizeButton(changed);
     }
 
-    // Only when the open tab holds both.
+    // Only when there are both.
     void DrawSwitch(const Source& src, bool& changed) {
-        if (!src.HasMaps() || !src.HasTablets()) return;
+        if (!src.OfferMaps() || !src.OfferTablets()) return;
         char label[64];
+        const bool bag = src.CurrencyTab();
         const bool tablets = m_cfg.Tablets;
-        std::snprintf(label, sizeof(label), "Maps %d###maps", src.MapInfo.StashMaps);
+        std::snprintf(label, sizeof(label), "Maps %d###maps", bag ? src.MapInfo.BagToCraft : src.MapInfo.StashMaps);
         if (Chip(label, !tablets) && tablets) { m_cfg.Tablets = false; changed = true; }
         ImGui::SameLine(0.f, 2.f);
-        std::snprintf(label, sizeof(label), "Tablets %d###tablets", src.TabletInfo.AllTablets);
+        std::snprintf(label, sizeof(label), "Tablets %d###tablets",
+                      bag ? src.TabletInfo.AllBagToCraft : src.TabletInfo.AllTablets);
         if (Chip(label, tablets) && !tablets) { m_cfg.Tablets = true; changed = true; }
         ImGui::SameLine(0.f, ImGui::GetStyle().ItemSpacing.x * 2.5f);
     }
 
-    static Action CraftAndTake(int toCraft, int toTake) {
-        Action action = Action::None;
+    // The Craft button and what it works on. A currency tab has nothing to craft in it, so it offers
+    // the inventory alone.
+    template <class CrafterT, class InfoT>
+    static bool CraftButton(const PluginSDK::Context* ctx, CrafterT& crafter, const InfoT& info,
+                            bool currencyTab, bool& changed) {
         char label[64];
-        ImGui::BeginDisabled(toCraft == 0);
-        std::snprintf(label, sizeof(label), "Craft %d###craft", toCraft);
-        if (CardUi::PrimaryButton(label)) action = Action::Craft;
+        ImGui::BeginDisabled(info.ToCraft == 0);
+        std::snprintf(label, sizeof(label), "Craft %d###craft", info.ToCraft);
+        const bool clicked = CardUi::PrimaryButton(label);
         ImGui::EndDisabled();
 
+        const bool bag   = crafter.Settings().CraftInventory;
+        const bool stash = crafter.Settings().CraftOpenStash;
         ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(CardUi::kMutedText, "from");
+        ImGui::SameLine();
+        std::snprintf(label, sizeof(label), "Inventory %d###bag", info.BagToCraft);
+        if (Chip(label, bag)) {
+            crafter.SetCraftFrom(ctx, !bag, stash);
+            changed = true;
+        }
+        if (!currencyTab) {
+            ImGui::SameLine();
+            std::snprintf(label, sizeof(label), "Stash tab %d###stash", info.StashToCraft);
+            if (Chip(label, stash)) {
+                crafter.SetCraftFrom(ctx, bag, !stash);
+                changed = true;
+            }
+        }
+        return clicked;
+    }
+
+    static bool TakeButton(int toTake) {
+        char label[64];
+        ImGui::SameLine(0.f, ImGui::GetStyle().ItemSpacing.x * 2.5f);
         ImGui::BeginDisabled(toTake == 0);
         std::snprintf(label, sizeof(label), "Take %d###take", toTake);
-        if (ImGui::Button(label)) action = Action::Take;
+        const bool clicked = ImGui::Button(label);
         ImGui::EndDisabled();
-        return action;
+        return clicked;
+    }
+
+    // Arrows around the tablet type. Returns the step to take after the bar is drawn.
+    static int TypeSelector(int type) {
+        // The name keeps the width of the longest one, so that the arrows stay under the mouse.
+        float nameWidth = 0.f;
+        for (const char* name : TabletCrafter::kTabletTypeNames) {
+            nameWidth = (std::max)(nameWidth, ImGui::CalcTextSize(name).x);
+        }
+        int step = 0;
+        ImGui::SameLine(0.f, ImGui::GetStyle().ItemSpacing.x * 2.5f);
+        if (ImGui::ArrowButton("##prev", ImGuiDir_Left)) step = -1;
+        ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        const float nameX = ImGui::GetCursorPosX();
+        ImGui::TextColored(ImVec4(0.31f, 0.90f, 1.f, 1.f), "%s", TabletCrafter::kTabletTypeNames[type]);
+        ImGui::SameLine(nameX + nameWidth + ImGui::GetStyle().ItemSpacing.x);
+        if (ImGui::ArrowButton("##next", ImGuiDir_Right)) step = 1;
+        return step;
+    }
+
+    static int TabletType(const TabletCrafter::Crafter& crafter) {
+        return std::clamp(crafter.Settings().TabletTypeFilter, 0, TabletCrafter::kTabletProfileCount);
+    }
+
+    // The currency in reach. An orb that the next step needs and that is missing shows in amber.
+    static void OrbText(const WaystoneCrafter::OrbStock& orbs, bool tablets) {
+        ImGui::TextColored(CardUi::kMutedText, "Currency:");
+        for (int i = 0; i < WaystoneCrafter::kCraftOrbCount; ++i) {
+            const auto& orb = WaystoneCrafter::kCraftOrbs[i];
+            const bool missing = orbs.Count[i] == 0 && orbs.Needed[i];
+            if ((tablets && !orb.ForTablets) || (orbs.Count[i] == 0 && !missing)) continue;
+            ImGui::SameLine();
+            if (missing) ImGui::TextColored(CardUi::kAccentAmber, "no %s", orb.Short);
+            else         ImGui::Text("%s %d", orb.Short, orbs.Count[i]);
+        }
+    }
+
+    Action DrawCurrencyTab(const PluginSDK::Context* ctx, bool tablets, Source& src, bool& changed) {
+        bool craft = false;
+        int  step  = 0;
+        DrawSwitch(src, changed);
+        if (tablets) {
+            craft = CraftButton(ctx, src.Tablets, src.TabletInfo, true, changed);
+            step  = TypeSelector(TabletType(src.Tablets));
+        } else {
+            craft = CraftButton(ctx, src.Maps, src.MapInfo, true, changed);
+            if (!src.OfferTablets()) {
+                ImGui::SameLine(0.f, ImGui::GetStyle().ItemSpacing.x * 2.5f);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted("Maps");
+            }
+        }
+        MinimizeButton(changed);
+        OrbText(tablets ? src.TabletInfo.Orbs : src.MapInfo.Orbs, tablets);
+        if (step != 0) {
+            src.Tablets.StepType(ctx, step);
+            changed = true;
+        }
+        return craft ? Action::Craft : Action::None;
     }
 
     static void InventoryText(int bagFree) {
@@ -254,7 +357,9 @@ private:
         char label[64];
 
         DrawSwitch(src, changed);
-        Action action = CraftAndTake(info.ToCraft, info.ToTake);
+        Action action = Action::None;
+        if (CraftButton(ctx, crafter, info, false, changed)) action = Action::Craft;
+        if (TakeButton(info.ToTake)) action = Action::Take;
         ImGui::SameLine();
         ImGui::BeginDisabled(info.ToSort == 0);
         if (ImGui::Button("Sort")) action = Action::Sort;
@@ -309,23 +414,11 @@ private:
         char label[64];
 
         DrawSwitch(src, changed);
-        const Action action = CraftAndTake(info.ToCraft, info.ToTake);
-
-        // The name keeps the width of the longest one, so that the arrows stay under the mouse.
-        float nameWidth = 0.f;
-        for (const char* name : TabletCrafter::kTabletTypeNames) {
-            nameWidth = (std::max)(nameWidth, ImGui::CalcTextSize(name).x);
-        }
-        int step = 0;
-        const int type = std::clamp(crafter.Settings().TabletTypeFilter, 0, TabletCrafter::kTabletProfileCount);
-        ImGui::SameLine(0.f, ImGui::GetStyle().ItemSpacing.x * 2.5f);
-        if (ImGui::ArrowButton("##prev", ImGuiDir_Left)) step = -1;
-        ImGui::SameLine();
-        ImGui::AlignTextToFramePadding();
-        const float nameX = ImGui::GetCursorPosX();
-        ImGui::TextColored(ImVec4(0.31f, 0.90f, 1.f, 1.f), "%s", TabletCrafter::kTabletTypeNames[type]);
-        ImGui::SameLine(nameX + nameWidth + ImGui::GetStyle().ItemSpacing.x);
-        if (ImGui::ArrowButton("##next", ImGuiDir_Right)) step = 1;
+        Action action = Action::None;
+        if (CraftButton(ctx, crafter, info, false, changed)) action = Action::Craft;
+        if (TakeButton(info.ToTake)) action = Action::Take;
+        const int type = TabletType(crafter);
+        const int step = TypeSelector(type);
         MinimizeButton(changed);
 
         // Take list: any mix of kinds, with the number of tablets of each.

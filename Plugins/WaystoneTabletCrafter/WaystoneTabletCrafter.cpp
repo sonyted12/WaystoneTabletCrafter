@@ -335,7 +335,7 @@ private:
     void DrawStashBarCard() {
         auto& bar = m_bar.Settings();
         if (CardUi::BeginCard("##StashBarCard", "Stash Bar",
-                "Buttons under the stash grid. The bar shows while the stash is open and the open tab has maps or tablets.")) {
+                "Buttons under the stash grid. The bar shows while the stash is open and the open tab has maps or tablets, and on a currency tab when the inventory has some to craft.")) {
             ImGui::Checkbox("Show the bar", &bar.Show);
             ImGui::Checkbox("Minimized", &bar.Minimized);
             ImGui::Checkbox("Lock position and size", &bar.Locked);

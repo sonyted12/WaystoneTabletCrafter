@@ -20,6 +20,8 @@ A POE2Fixer plugin (Plugin SDK v6) that crafts waystones and precursor tablets w
 **Stash bar**
 
 - Craft, Take, Sort and Stop buttons under the stash grid. It shows while the stash is open and the open tab has maps or tablets. Sort is for maps only.
+- Inventory and Stash tab next to Craft choose what gets crafted. Currency always comes from both your inventory and the open tab.
+- The bar also shows on a currency tab when your inventory has maps or tablets to craft.
 - When a tab holds both, a Maps / Tablets switch appears on the bar.
 - Drag it to move it, drag its bottom-right corner to resize it, and use - to minimize it.
 - A run pauses while your mouse is on the bar, so that you can click Stop.
