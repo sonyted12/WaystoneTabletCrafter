@@ -8,7 +8,10 @@
 #pragma once
 
 #include <plugin_sdk/PluginSDK.h>
+#include "CraftLog.h"
 #include "InputHumanizer.h"
+#include "ItemRect.h"
+#include "OrbUse.h"
 #include "CardUi.h"
 #include "Hotkeys.h"
 
@@ -681,25 +684,6 @@ inline bool IsOpenStash(int invId, const std::string& name, int w, int h) {
            (w >= 10 && h >= 5);
 }
 
-inline bool ResolveItemRect(const PluginSDK::Inventory& inv, const PluginSDK::InventoryItem& it,
-                            float& x, float& y, float& w, float& h) {
-    if (it.ScreenValid && it.ScreenW > 1.f && it.ScreenH > 1.f) {
-        x = it.ScreenX;
-        y = it.ScreenY;
-        w = it.ScreenW;
-        h = it.ScreenH;
-        return true;
-    }
-    if (inv.Grid.Valid && inv.Grid.CellSize > 1.f) {
-        x = inv.Grid.GridScreenX + static_cast<float>(it.SlotX) * inv.Grid.CellSize;
-        y = inv.Grid.GridScreenY + static_cast<float>(it.SlotY) * inv.Grid.CellSize;
-        w = static_cast<float>((std::max)(1, it.Width))  * inv.Grid.CellSize;
-        h = static_cast<float>((std::max)(1, it.Height)) * inv.Grid.CellSize;
-        return true;
-    }
-    return false;
-}
-
 inline bool SendClientClick(HWND gameHwnd, float clientX, float clientY, bool rightClick,
                             bool holdShift = false, bool holdCtrl = false) {
     return Humanizer::SendHumanClick(gameHwnd, clientX, clientY, rightClick, holdShift, holdCtrl);
@@ -729,7 +713,7 @@ inline std::vector<std::string> ParseCsvKeywords(const std::string& csv) {
 
 class Crafter {
 public:
-    enum class State { Idle, ClickOmen, WaitAfterOmen, ClickCurrency, ClickTarget, WaitRefresh };
+    enum class State { Idle, ClickOmen, WaitAfterOmen, ClickCurrency, ClickTarget, CheckTarget, WaitRefresh };
     enum class SortState { Pull, SwitchToTarget, Dump, SwitchBack };
 
     Config& Settings() { return m_cfg; }
@@ -761,7 +745,9 @@ public:
         m_actionsDone = 0;
         m_stuckAddr = 0;
         m_stuckSameCount = 0;
+        m_orbUse.Reset();
         m_status = "Crafting (" + Hotkeys::StopKeys() + " to stop)...";
+        CraftLog::Line("--- Craft waystones: %d in reach", GetBarInfo().ToCraft);
     }
 
     void StartPick() {
@@ -800,6 +786,7 @@ public:
 
     void Stop(const std::string& reason = "Stopped.") {
         Humanizer::Cancel();
+        if (IsRunning()) CraftLog::Line("--- %s", reason.c_str());
         m_running = false;
         m_picking = false;
         m_sorting = false;
@@ -896,11 +883,6 @@ public:
         }
         if (now < m_nextStepAt) return;
 
-        // Refresh inventory after async click settled before scanning.
-        if (m_pendingInvId > 0 && m_state == State::WaitRefresh) {
-            ctx->Inventory.Scan(m_pendingInvId);
-            m_pendingInvId = 0;
-        }
         if (m_sorting || m_picking) {
             ctx->Inventory.Scan(1);
         }
@@ -995,25 +977,47 @@ public:
                 Humanizer::SetBatchShift(true);
             }
             const auto& bt = m_craftBatch[m_batchIdx];
+            m_orbUse.Begin(ctx, bt.InvId, bt.X, bt.Y, m_pendingCurrency, "Waystone T" + std::to_string(bt.Tier));
             if (!SendClientClick(gameHwnd, bt.X, bt.Y, false, false, false)) {
                 Stop("Stopped: failed to click waystone.");
                 return;
             }
+            m_nextClickAt = now + std::chrono::milliseconds(delayMs);
+            m_state = State::CheckTarget;
+            return;
+        }
+
+        if (m_state == State::CheckTarget) {
+            const auto result = m_orbUse.Tick(ctx, gameHwnd);
+            if (result == OrbUse::Result::Wait) return;
+            if (result == OrbUse::Result::Failed) {
+                Stop("Stopped: " + m_orbUse.Error() + ".");
+                return;
+            }
+            if (result == OrbUse::Result::Retry) {
+                m_craftBatch.clear();
+                m_state = State::Idle;
+                m_nextStepAt = now + std::chrono::milliseconds(delayMs);
+                return;
+            }
+            const auto& bt = m_craftBatch[m_batchIdx];
             ++m_actionsDone;
             --m_batchStackLeft;
             if (m_pendingCurrency == "Chaos Orb") {
                 m_chaosUsedPerAddr[bt.Addr]++;
             }
-            m_pendingInvId = bt.InvId;
             ++m_batchIdx;
             const bool moreInBatch = (m_batchIdx < m_craftBatch.size()) && (m_batchStackLeft > 0);
             if (moreInBatch) {
                 m_status = m_pendingCurrency + " batch " + std::to_string(m_batchIdx) + "/" +
                            std::to_string(m_craftBatch.size()) + " (" + std::to_string(m_actionsDone) + " total)";
-                m_nextStepAt = now + std::chrono::milliseconds(delayMs);
+                m_state      = State::ClickTarget;
+                m_nextStepAt = (std::max)(now, m_nextClickAt);
             } else {
                 m_craftBatch.clear();
                 m_state = State::WaitRefresh;
+                // The check has read the item. The orb stacks still need a scan, and scans are asynchronous.
+                ctx->Inventory.Scan(m_currencyInvId);
                 m_nextStepAt = now + std::chrono::milliseconds(Humanizer::EffectiveDelayMs(m_cfg.ActionDelayMs, 110));
             }
             return;
@@ -1093,8 +1097,8 @@ public:
         m_batchIdx          = 0;
         m_batchStackLeft    = (std::max)(1, curr->StackCount);
         m_pendingTargetAddr = first.Addr;
-        m_pendingInvId      = first.InvId;
         m_pendingCurrency   = batchCurr;
+        m_currencyInvId     = curr->InventoryId;
         m_currX             = curr->CenterX;
         m_currY             = curr->CenterY;
         m_status            = "Picking " + batchCurr + " for " + std::to_string(m_craftBatch.size()) +
@@ -2437,7 +2441,6 @@ private:
     std::chrono::steady_clock::time_point m_nextStepAt{};
 
     uintptr_t                             m_pendingTargetAddr = 0;
-    int                                   m_pendingInvId      = 0;
     bool                                  m_pendingInStash    = false;
     std::string                           m_pendingCurrency;
     float                                 m_omenX = 0.f, m_omenY = 0.f;
@@ -2498,6 +2501,9 @@ private:
     std::vector<BatchTarget>              m_craftBatch;
     size_t                                m_batchIdx = 0;
     int                                   m_batchStackLeft = 0;
+    OrbUse                                m_orbUse;
+    int                                   m_currencyInvId = 0;
+    std::chrono::steady_clock::time_point m_nextClickAt{};
     std::vector<WaystoneInfo>             m_waystones;
     std::vector<WaystoneInfo>             m_pickMatches;
     std::vector<CurrencySlot>             m_currencies;

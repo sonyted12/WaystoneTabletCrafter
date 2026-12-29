@@ -408,7 +408,7 @@ inline std::vector<ModDef> LoadTabletModCatalog(const std::filesystem::path& plu
 
 class Crafter {
 public:
-    enum class State { Idle, ClickCurrency, ClickTarget, WaitRefresh };
+    enum class State { Idle, ClickCurrency, ClickTarget, CheckTarget, WaitRefresh };
 
     bool IsRunning() const { return m_running || m_taking; }
 
@@ -476,7 +476,9 @@ public:
         m_actionsDone = 0;
         m_stuckAddr = 0;
         m_stuckSameCount = 0;
+        m_orbUse.Reset();
         m_status = "Crafting tablets (" + Hotkeys::StopKeys() + " to stop)...";
+        CraftLog::Line("--- Craft tablets: %d in reach", GetBarInfo().ToCraft);
     }
 
     void StartTake() {
@@ -492,6 +494,7 @@ public:
 
     void Stop(const std::string& reason = "Stopped.") {
         Humanizer::Cancel();
+        if (IsRunning()) CraftLog::Line("--- %s", reason.c_str());
         m_running = false;
         m_taking  = false;
         m_state = State::Idle;
@@ -525,10 +528,6 @@ public:
             return;
         }
         if (now < m_nextStepAt) return;
-        if (m_pendingInvId > 0 && m_state == State::WaitRefresh) {
-            ctx->Inventory.Scan(m_pendingInvId);
-            m_pendingInvId = 0;
-        }
 
         const int delayMs = Humanizer::EffectiveDelayMs(m_cfg.ActionDelayMs);
 
@@ -548,15 +547,28 @@ public:
         }
 
         if (m_state == State::ClickTarget) {
+            m_orbUse.Begin(ctx, m_targetInvId, m_targetX, m_targetY, m_pendingCurrency, m_pendingName);
             if (!WaystoneCrafter::SendClientClick(gameHwnd, m_targetX, m_targetY, false)) {
                 Stop("Stopped: failed to click tablet.");
                 return;
             }
-            ++m_actionsDone;
-            if (m_pendingInvId > 0) ctx->Inventory.Scan(m_pendingInvId);
-            m_state = State::WaitRefresh;
-            // Extra settle after Alchemy/Regal/Exalt so server & memory update cleanly before next read.
-            m_nextStepAt = now + std::chrono::milliseconds(Humanizer::EffectiveDelayMs(m_cfg.ActionDelayMs, 110));
+            m_nextClickAt = now + std::chrono::milliseconds(Humanizer::EffectiveDelayMs(m_cfg.ActionDelayMs, 110));
+            m_state = State::CheckTarget;
+            return;
+        }
+
+        if (m_state == State::CheckTarget) {
+            const auto result = m_orbUse.Tick(ctx, gameHwnd);
+            if (result == OrbUse::Result::Wait) return;
+            if (result == OrbUse::Result::Failed) {
+                Stop("Stopped: " + m_orbUse.Error() + ".");
+                return;
+            }
+            if (result == OrbUse::Result::Applied) ++m_actionsDone;
+            // The check has read the tablet. The orb stacks still need a scan, and scans are asynchronous.
+            ctx->Inventory.Scan(m_currencyInvId);
+            m_state      = State::WaitRefresh;
+            m_nextStepAt = (std::max)(now + std::chrono::milliseconds(100), m_nextClickAt);
             return;
         }
 
@@ -584,8 +596,10 @@ public:
                 Stop("Out of " + t.NextAction + " (" + std::to_string(m_actionsDone) + " clicks done).");
                 return;
             }
-            m_pendingInvId   = t.InventoryId;
-            m_pendingInStash = t.InStash;
+            m_targetInvId     = t.InventoryId;
+            m_currencyInvId   = curr->InventoryId;
+            m_pendingCurrency = t.NextAction;
+            m_pendingName     = t.BaseName;
             m_currX          = curr->CenterX;
             m_currY          = curr->CenterY;
             m_targetX        = t.ScreenX + t.ScreenW * 0.5f;
@@ -1052,8 +1066,12 @@ private:
     std::chrono::steady_clock::time_point m_lastScan{};
     std::chrono::steady_clock::time_point m_nextStepAt{};
 
-    int                                   m_pendingInvId   = 0;
-    bool                                  m_pendingInStash = false;
+    int                                   m_targetInvId    = 0;
+    int                                   m_currencyInvId  = 0;
+    std::string                           m_pendingCurrency;
+    std::string                           m_pendingName;
+    std::chrono::steady_clock::time_point m_nextClickAt{};
+    OrbUse                                m_orbUse;
     float                                 m_currX = 0.f, m_currY = 0.f;
     float                                 m_targetX = 0.f, m_targetY = 0.f;
 

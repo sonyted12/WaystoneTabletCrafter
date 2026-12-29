@@ -42,6 +42,8 @@ These are the defaults. Change them in the General tab.
 
 Crafting also stops when the game window loses focus.
 
+If a craft run goes wrong, `config\craft_log.txt` in the plugin folder shows what it clicked. It holds item names, orbs and screen positions only.
+
 ## Install
 
 1. Download `WaystoneTabletCrafter.zip` from [Releases](https://github.com/sonyted12/WaystoneTabletCrafter/releases/latest).

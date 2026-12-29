@@ -123,6 +123,7 @@ public:
 
     void OnEnable(bool /*isGameAttached*/) override {
         BindImGui();
+        CraftLog::Open(DirectoryPath());
         m_s.Load(DirectoryPath(), m_bar.Settings());
         m_waystone.Load(DirectoryPath());
         m_tablet.Load(DirectoryPath());
