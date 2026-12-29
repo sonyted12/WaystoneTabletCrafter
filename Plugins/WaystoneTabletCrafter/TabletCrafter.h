@@ -3,7 +3,8 @@
 // In-game Precursor Tablet Crafter module (POEFixer SDK v6).
 // Loads all 13 prefixes & 73 suffixes at runtime from Resources/mod_categories/Tablet.json,
 // matches rolled tablet mods by hash32 / id / statKey, highlights hits on screen, and
-// upgrades/fills tablets (Transmute/Aug/Alch/Regal/Exalt up to 4 mods). The plugin starts and stops it (hotkeys).
+// upgrades/fills tablets (Transmute/Aug/Alch/Regal/Exalt up to 4 mods), and takes tablets from the open
+// stash tab into the inventory. The plugin starts and stops it (hotkeys and the stash bar).
 
 #pragma once
 
@@ -35,6 +36,13 @@ struct ModDef {
 
 constexpr int kTabletProfileCount = 8; // 0=Ritual, 1=Breach, 2=Delirium, 3=Expedition, 4=Irradiated, 5=Overseer, 6=Abyss, 7=Temple
 
+constexpr int kFullTabletAffixes = 4;  // a rare tablet holds 4 mods
+
+// Names of TabletTypeFilter: 0 is every type, 1..8 is the profile of that type.
+inline constexpr const char* kTabletTypeNames[kTabletProfileCount + 1] = {
+    "All types", "Ritual", "Breach", "Delirium", "Expedition", "Irradiated", "Overseer", "Abyss", "Temple"
+};
+
 struct TabletProfile {
     int  TargetAffixes     = 4;
     int  MinMatchedTargets = 1;
@@ -54,6 +62,9 @@ struct Config {
     int  TabletTypeFilter  = 0;     // 0=All, 1=Ritual, 2=Breach, 3=Delirium, 4=Expedition, 5=Irradiated, 6=Overseer, 7=Abyss, 8=Temple
     int  EditProfileIdx    = 0;     // 0..7 active profile edited in Crafter UI
     int  ActionDelayMs     = 140;
+    int  TakeKinds         = WaystoneCrafter::kPickAll; // what Take moves to the inventory (kPick* mask)
+    bool TakeCorrupted     = false;
+    bool TakeOnlyHits      = false;
 
     TabletProfile Profiles[kTabletProfileCount];
 
@@ -77,6 +88,9 @@ struct Config {
         out << "  \"TabletTypeFilter\": "    << TabletTypeFilter << ",\n";
         out << "  \"EditProfileIdx\": "      << EditProfileIdx << ",\n";
         out << "  \"ActionDelayMs\": "       << ActionDelayMs << ",\n";
+        out << "  \"TakeKinds\": "           << TakeKinds << ",\n";
+        out << "  \"TakeCorrupted\": "       << (TakeCorrupted ? "true" : "false") << ",\n";
+        out << "  \"TakeOnlyHits\": "        << (TakeOnlyHits  ? "true" : "false") << ",\n";
         for (int i = 0; i < kTabletProfileCount; ++i) {
             const auto& pr = Profiles[i];
             const std::string pfx = "Profile" + std::to_string(i) + "_";
@@ -148,6 +162,9 @@ struct Config {
         readInt("TabletTypeFilter",   0,  8,   TabletTypeFilter);
         readInt("EditProfileIdx",     0,  7,   EditProfileIdx);
         readInt("ActionDelayMs",      60, 600, ActionDelayMs);
+        readInt("TakeKinds",          0,  WaystoneCrafter::kPickAll, TakeKinds);
+        TakeCorrupted       = readBool("TakeCorrupted", TakeCorrupted);
+        TakeOnlyHits        = readBool("TakeOnlyHits", TakeOnlyHits);
 
         if (c.find("\"Profile0_WantedModIds\"") != std::string::npos) {
             for (int i = 0; i < kTabletProfileCount; ++i) {
@@ -183,6 +200,7 @@ struct TabletInfo {
     uintptr_t   Address      = 0;
     int         InventoryId  = 0;
     bool        InStash      = false;
+    bool        ForCraft     = false; // false: listed only so that Take can move it
     int         SlotX        = 0;
     int         SlotY        = 0;
     float       ScreenX      = 0.f;
@@ -199,6 +217,29 @@ struct TabletInfo {
     bool        TargetHit    = false;
     std::string MatchedSummary;
     std::string NextAction;
+};
+
+// The kPick* kind of a tablet, 0 for a unique. An unidentified rare still needs work, so it is not full.
+inline int TakeKindOf(const TabletInfo& t) {
+    if (t.Rarity == 0) return WaystoneCrafter::kPickNormal;
+    if (t.Rarity == 1) return WaystoneCrafter::kPickMagic;
+    if (t.Rarity != 2) return 0;
+    return (t.IsIdentified && t.AffixCount >= kFullTabletAffixes) ? WaystoneCrafter::kPickRareFull
+                                                                  : WaystoneCrafter::kPickRareOpen;
+}
+
+// What the stash bar shows. The counts are for the chosen tablet type unless noted.
+struct BarInfo {
+    bool StashOpen  = false;
+    int  AllTablets = 0;   // stash tablets of every type
+    int  Tablets    = 0;
+    int  Hits       = 0;
+    int  Corrupted  = 0;
+    int  ToCraft    = 0;   // open tab and inventory, as the crafter would run
+    int  ToTake     = 0;
+    int  HitMatches = 0;   // what Take finds with "Only hits" on
+    int  BagFree    = 0;
+    int  KindMatches[WaystoneCrafter::kPickKindCount]{}; // stash tablets per kind, hit or not
 };
 
 inline bool IsTabletItem(const PluginSDK::InventoryItem& it) {
@@ -365,7 +406,46 @@ class Crafter {
 public:
     enum class State { Idle, ClickCurrency, ClickTarget, WaitRefresh };
 
-    bool IsRunning() const { return m_running; }
+    bool IsRunning() const { return m_running || m_taking; }
+
+    const Config& Settings() const { return m_cfg; }
+    const std::string& Status() const { return m_status; }
+    void SetStatus(const std::string& text) { m_status = text; }
+
+    // Counts from the latest scan.
+    BarInfo GetBarInfo() const {
+        BarInfo b;
+        b.StashOpen  = m_stashOpen;
+        b.AllTablets = m_stashTablets;
+        b.BagFree    = m_bagFreeCells;
+        for (const auto& t : m_tablets) {
+            if (!t.NextAction.empty()) ++b.ToCraft;
+            if (!t.InStash) continue;
+            ++b.Tablets;
+            if (t.TargetHit)   ++b.Hits;
+            if (t.IsCorrupted) ++b.Corrupted;
+            if (MatchesTake(t, m_cfg.TakeKinds, m_cfg.TakeOnlyHits)) ++b.ToTake;
+            if (MatchesTake(t, m_cfg.TakeKinds, true))               ++b.HitMatches;
+            for (int i = 0; i < WaystoneCrafter::kPickKindCount; ++i) {
+                if (MatchesTake(t, WaystoneCrafter::kPickKinds[i].Mask, false)) ++b.KindMatches[i];
+            }
+        }
+        b.ToTake = (std::min)(b.ToTake, m_bagFreeCells);
+        return b;
+    }
+
+    void StepType(const PluginSDK::Context* ctx, int step) {
+        constexpr int n = kTabletProfileCount + 1;
+        m_cfg.TabletTypeFilter = ((m_cfg.TabletTypeFilter + step) % n + n) % n;
+        if (m_cfg.TabletTypeFilter > 0) m_cfg.EditProfileIdx = m_cfg.TabletTypeFilter - 1;
+        if (ctx) ScanVisible(ctx);
+    }
+
+    void SetTakeList(int kinds, bool corrupted, bool onlyHits) {
+        m_cfg.TakeKinds     = kinds;
+        m_cfg.TakeCorrupted = corrupted;
+        m_cfg.TakeOnlyHits  = onlyHits;
+    }
 
     void Load(const std::filesystem::path& dir) {
         m_pluginDir = dir;
@@ -376,6 +456,7 @@ public:
     void Save(const std::filesystem::path& dir) const { m_cfg.Save(dir); }
 
     void Start() {
+        m_taking  = false;
         m_running = true;
         m_state = State::Idle;
         m_actionsDone = 0;
@@ -384,9 +465,21 @@ public:
         m_status = "Crafting tablets (" + Hotkeys::StopKeys() + " to stop)...";
     }
 
+    void StartTake() {
+        m_running      = false;
+        m_taking       = true;
+        m_state        = State::Idle;
+        m_takenCount   = 0;
+        m_takeBagFree  = -1;
+        m_takeNoMove   = 0;
+        m_takenAddrs.clear();
+        m_status = "Taking tablets (" + Hotkeys::StopKeys() + " to stop)...";
+    }
+
     void Stop(const std::string& reason = "Stopped.") {
         Humanizer::Cancel();
         m_running = false;
+        m_taking  = false;
         m_state = State::Idle;
         m_status = reason;
     }
@@ -395,7 +488,7 @@ public:
         if (!ctx) return;
 
         const auto now = std::chrono::steady_clock::now();
-        if (!m_running) {
+        if (!IsRunning()) {
             if (m_lastScan.time_since_epoch().count() == 0 ||
                 (now - m_lastScan) >= std::chrono::milliseconds(250)) {
                 m_lastScan = now;
@@ -424,6 +517,11 @@ public:
         }
 
         const int delayMs = Humanizer::EffectiveDelayMs(m_cfg.ActionDelayMs);
+
+        if (m_taking) {
+            TickTake(ctx, gameHwnd, now, delayMs);
+            return;
+        }
 
         if (m_state == State::ClickCurrency) {
             if (!WaystoneCrafter::SendClientClick(gameHwnd, m_currX, m_currY, true)) {
@@ -487,13 +585,14 @@ public:
         Stop("Done! All matching tablets crafted (" + std::to_string(m_actionsDone) + " clicks).");
     }
 
-    void DrawOverlay(const PluginSDK::Context* ctx) const {
-        if (!ctx || (!m_cfg.ShowOverlay && !m_running)) return;
+    // showBanner is off while the stash bar shows the status itself.
+    void DrawOverlay(const PluginSDK::Context* ctx, bool showBanner) const {
+        if (!ctx || (!m_cfg.ShowOverlay && !IsRunning())) return;
 
         ImDrawList* dl = ImGui::GetBackgroundDrawList();
         if (m_cfg.ShowOverlay && dl) {
             for (const auto& t : m_tablets) {
-                if (t.ScreenW < 8.f || t.ScreenH < 8.f) continue;
+                if (!t.ForCraft || t.ScreenW < 8.f || t.ScreenH < 8.f) continue;
                 const ImVec2 p0(t.ScreenX, t.ScreenY);
                 const ImVec2 p1(t.ScreenX + t.ScreenW, t.ScreenY + t.ScreenH);
 
@@ -530,7 +629,7 @@ public:
             }
         }
 
-        if (m_running) {
+        if (showBanner && IsRunning()) {
             ImGui::SetNextWindowPos(ImVec2(24.f, 74.f), ImGuiCond_FirstUseEver);
             ImGui::SetNextWindowBgAlpha(0.88f);
             ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.35f, 0.95f, 0.55f, 0.95f));
@@ -538,7 +637,7 @@ public:
             if (ImGui::Begin("##TabletCrafterBanner", nullptr,
                              ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar |
                              ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings)) {
-                ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.55f, 1.0f), "Tablet Crafter ACTIVE");
+                ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.55f, 1.0f), m_taking ? "Taking Tablets" : "Tablet Crafter ACTIVE");
                 ImGui::SameLine();
                 ImGui::TextDisabled("(%s to stop)", Hotkeys::StopKeys().c_str());
                 ImGui::TextUnformatted(m_status.c_str());
@@ -550,7 +649,7 @@ public:
     }
 
     void DrawSettings(const PluginSDK::Context* ctx) {
-        if (!m_running) {
+        if (!IsRunning()) {
             if (CardUi::PrimaryButton(Hotkeys::Label("Start Tablet Craft", Hotkeys::Get().Tablet).c_str())) Start();
         } else {
             if (CardUi::DangerButton(("STOP (" + Hotkeys::StopKeys() + ")").c_str())) Stop("Stopped by button.");
@@ -566,8 +665,8 @@ public:
             m_status = "Saved Tablet Crafter settings.";
         }
         ImGui::SameLine();
-        CardUi::Badge(m_running ? "Running" : "Idle",
-                          m_running ? CardUi::kAccentAmber : CardUi::kMutedText);
+        CardUi::Badge(IsRunning() ? "Running" : "Idle",
+                          IsRunning() ? CardUi::kAccentAmber : CardUi::kMutedText);
         ImGui::SameLine();
         ImGui::TextColored(CardUi::kMutedText, "%s", m_status.c_str());
         ImGui::Dummy(ImVec2(0.f, 3.f));
@@ -653,15 +752,17 @@ public:
 
         // Full-width visible tablets card below
         if (CardUi::BeginCard("##TabPreviewCard", "Visible Tablets")) {
-            int hits = 0, need = 0;
+            int visible = 0, hits = 0, need = 0;
             for (const auto& t : m_tablets) {
+                if (!t.ForCraft) continue;
+                ++visible;
                 if (t.TargetHit) ++hits;
                 if (!t.NextAction.empty()) ++need;
             }
             ImGui::TextColored(CardUi::kMutedText, "Visible: %d | HIT: %d | Need crafting: %d",
-                static_cast<int>(m_tablets.size()), hits, need);
+                visible, hits, need);
 
-            if (!m_tablets.empty() && ImGui::BeginTable("##TabletPreview", 5,
+            if (visible > 0 && ImGui::BeginTable("##TabletPreview", 5,
                     ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
                     ImVec2(0.f, 135.f))) {
                 ImGui::TableSetupColumn("Tablet");
@@ -671,6 +772,7 @@ public:
                 ImGui::TableSetupColumn("Next Step");
                 ImGui::TableHeadersRow();
                 for (const auto& t : m_tablets) {
+                    if (!t.ForCraft) continue;
                     ImGui::TableNextRow();
                     ImGui::TableSetColumnIndex(0); ImGui::TextUnformatted(t.BaseName.c_str());
                     ImGui::TableSetColumnIndex(1);
@@ -700,6 +802,49 @@ private:
         if (name == "Regal Orb")            return "REGL";
         if (name == "Exalted Orb")          return "EX";
         return "USE";
+    }
+
+    bool MatchesTake(const TabletInfo& t, int kinds, bool onlyHits) const {
+        return t.InStash && (TakeKindOf(t) & kinds) != 0 &&
+               (m_cfg.TakeCorrupted || !t.IsCorrupted) && (!onlyHits || t.TargetHit);
+    }
+
+    // Ctrl + left-click moves one tablet per step, until the inventory is full or nothing matches.
+    void TickTake(const PluginSDK::Context* ctx, HWND gameHwnd,
+                  std::chrono::steady_clock::time_point now, int delayMs) {
+        ctx->Inventory.Scan(1);
+        m_lastScan = now;
+        ScanVisible(ctx);
+
+        if (m_bagFreeCells == 0) {
+            Stop("Stopped: Inventory full (" + std::to_string(m_takenCount) + " taken).");
+            return;
+        }
+        // A refused move must not click through the whole tab.
+        m_takeNoMove  = (m_takenCount > 0 && m_bagFreeCells == m_takeBagFree) ? m_takeNoMove + 1 : 0;
+        m_takeBagFree = m_bagFreeCells;
+        if (m_takeNoMove >= 4) {
+            Stop("Stopped: tablets are not reaching the inventory. Is it full?");
+            return;
+        }
+
+        for (const auto& t : m_tablets) {
+            if (!MatchesTake(t, m_cfg.TakeKinds, m_cfg.TakeOnlyHits)) continue;
+            if (m_takenAddrs.find(t.Address) != m_takenAddrs.end()) continue;
+            if (!WaystoneCrafter::SendClientClick(gameHwnd, t.ScreenX + t.ScreenW * 0.5f, t.ScreenY + t.ScreenH * 0.5f,
+                                                  false, false, true)) {
+                Stop("Stopped: failed to Ctrl+Click tablet.");
+                return;
+            }
+            m_takenAddrs.insert(t.Address);
+            ++m_takenCount;
+            m_status = "Taking tablets: " + std::to_string(m_takenCount) + " (" + t.BaseName + ")";
+            ctx->Inventory.Scan(t.InventoryId);
+            ctx->Inventory.Scan(1);
+            m_nextStepAt = now + std::chrono::milliseconds(delayMs + 40);
+            return;
+        }
+        Stop("Done taking (" + std::to_string(m_takenCount) + " taken, no more matching tablets in this tab).");
     }
 
     const WaystoneCrafter::CurrencySlot* FindCurrency(const std::string& exactName) const {
@@ -757,6 +902,10 @@ private:
     void ScanVisible(const PluginSDK::Context* ctx) {
         m_tablets.clear();
         m_currencies.clear();
+        m_stashTablets = 0;
+        m_bagFreeCells = 0;
+        m_stashOpen    = ctx->Game.HasStashTabs() &&
+                         ctx->Game.EnumerateStashTabs(PluginSDK::StashDomain::Own).IsOpen();
 
         // Precompute fast wanted-mod lookups per tablet profile (0..7).
         std::unordered_set<uint32_t>    wantedHashes[kTabletProfileCount];
@@ -773,12 +922,17 @@ private:
         }
 
         const auto invs = ctx->Inventory.GetAll();
-        // Pass 1: currencies
+        // Pass 1: currencies and free inventory cells
         for (const auto& inv : invs) {
             const std::string invName = ctx->Inventory.GetName(inv.InventoryId);
             const bool isBag   = WaystoneCrafter::IsPlayerBackpack(inv.InventoryId, invName);
             const bool isStash = WaystoneCrafter::IsOpenStash(inv.InventoryId, invName, inv.TotalBoxesX, inv.TotalBoxesY);
             if (!isBag && !isStash) continue;
+            if (isBag && inv.TotalBoxesX > 0 && inv.TotalBoxesY > 0) {
+                int usedCells = 0;
+                for (const auto& it : inv.Items) usedCells += (std::max)(1, it.Width) * (std::max)(1, it.Height);
+                m_bagFreeCells = (std::max)(0, inv.TotalBoxesX * inv.TotalBoxesY - usedCells);
+            }
             for (const auto& it : inv.Items) {
                 float sx = 0.f, sy = 0.f, sw = 0.f, sh = 0.f;
                 if (!WaystoneCrafter::ResolveItemRect(inv, it, sx, sy, sw, sh)) continue;
@@ -799,20 +953,22 @@ private:
             const std::string invName = ctx->Inventory.GetName(inv.InventoryId);
             const bool isBag   = WaystoneCrafter::IsPlayerBackpack(inv.InventoryId, invName);
             const bool isStash = WaystoneCrafter::IsOpenStash(inv.InventoryId, invName, inv.TotalBoxesX, inv.TotalBoxesY);
-            if (isBag && !m_cfg.CraftInventory) continue;
-            if (isStash && !m_cfg.CraftOpenStash) continue;
             if (!isBag && !isStash) continue;
+            if (isBag && !m_cfg.CraftInventory) continue;
+            const bool forCraft = isBag || m_cfg.CraftOpenStash;
 
             for (const auto& it : inv.Items) {
                 float sx = 0.f, sy = 0.f, sw = 0.f, sh = 0.f;
                 if (!WaystoneCrafter::ResolveItemRect(inv, it, sx, sy, sw, sh)) continue;
                 if (!IsTabletItem(it)) continue;
+                if (isStash) ++m_stashTablets;
                 if (!MatchesTabletType(it, m_cfg.TabletTypeFilter)) continue;
 
                 TabletInfo t;
                 t.Address      = it.Address;
                 t.InventoryId  = inv.InventoryId;
                 t.InStash      = isStash;
+                t.ForCraft     = forCraft;
                 t.SlotX        = it.SlotX;
                 t.SlotY        = it.SlotY;
                 t.ScreenX      = sx;
@@ -845,7 +1001,7 @@ private:
                     }
                 }
 
-                t.NextAction = DecideNextAction(t, pr);
+                if (forCraft) t.NextAction = DecideNextAction(t, pr);
                 m_tablets.push_back(std::move(t));
             }
         }
@@ -861,6 +1017,7 @@ private:
     std::filesystem::path                 m_pluginDir;
     std::vector<ModDef>                   m_catalog;
     bool                                  m_running = false;
+    bool                                  m_taking  = false;
     State                                 m_state   = State::Idle;
     std::chrono::steady_clock::time_point m_lastScan{};
     std::chrono::steady_clock::time_point m_nextStepAt{};
@@ -869,6 +1026,14 @@ private:
     bool                                  m_pendingInStash = false;
     float                                 m_currX = 0.f, m_currY = 0.f;
     float                                 m_targetX = 0.f, m_targetY = 0.f;
+
+    bool                                  m_stashOpen    = false;
+    int                                   m_stashTablets = 0;
+    int                                   m_bagFreeCells = 0;
+    int                                   m_takenCount   = 0;
+    int                                   m_takeBagFree  = -1; // free cells at the previous take
+    int                                   m_takeNoMove   = 0;  // takes in a row that did not reach the bag
+    std::unordered_set<uintptr_t>         m_takenAddrs;
 
     int                                   m_actionsDone = 0;
     uintptr_t                             m_stuckAddr = 0;

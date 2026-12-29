@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0
+
+- Stash bar for tablets: Craft, Take and Stop buttons while the open tab has tablets. The arrows choose one tablet type or all of them.
+- Take moves tablets from the open tab until the inventory is full. Pick any mix of Normal, Magic, Rare not full and Rare full (4 mods), with or without corrupted ones, or only tablets that hit your target mods.
+- When a tab holds both maps and tablets, a switch on the bar chooses between them.
+
 ## 1.1.0
 
 - Stash bar: Craft, Take, Sort and Stop buttons under the stash grid while the open tab has maps. It can be moved, resized and minimized.
