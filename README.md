@@ -15,10 +15,14 @@ A POE2Fixer plugin (Plugin SDK v6) that crafts waystones and precursor tablets w
 - One profile per tablet type (Ritual, Breach, Delirium, Expedition, Irradiated, Overseer, Abyss, Temple).
 - Target mod checklist, with HIT borders on matching tablets.
 - Transmutation, Augmentation, Alchemy, Regal and Exalted steps, each switchable per profile.
+- Take: moves matching tablets from the open stash tab until your inventory is full, by kind, by tablet type, or only the ones that hit your target mods.
 
 **Stash bar**
 
-- Craft, Take, Sort and Stop buttons under the stash grid. It shows while the stash is open and the open tab has maps.
+- Craft, Take, Sort and Stop buttons under the stash grid. It shows while the stash is open and the open tab has maps or tablets. Sort is for maps only.
+- Inventory and Stash tab next to Craft choose what gets crafted. Currency always comes from both your inventory and the open tab.
+- The bar also shows on a currency tab when your inventory has maps or tablets to craft.
+- When a tab holds both, a Maps / Tablets switch appears on the bar.
 - Drag it to move it, drag its bottom-right corner to resize it, and use - to minimize it.
 - A run pauses while your mouse is on the bar, so that you can click Stop.
 
@@ -37,6 +41,8 @@ These are the defaults. Change them in the General tab.
 | F8 | Stop (Esc always stops too) |
 
 Crafting also stops when the game window loses focus.
+
+If a craft run goes wrong, `config\craft_log.txt` in the plugin folder shows what it clicked. It holds item names, orbs and screen positions only.
 
 ## Install
 

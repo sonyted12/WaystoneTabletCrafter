@@ -44,6 +44,7 @@ struct CrafterSettings {
         out << "  \"StashBarShow\": "           << (bar.Show ? "true" : "false") << ",\n";
         out << "  \"StashBarMinimized\": "      << (bar.Minimized ? "true" : "false") << ",\n";
         out << "  \"StashBarLocked\": "         << (bar.Locked ? "true" : "false") << ",\n";
+        out << "  \"StashBarTablets\": "        << (bar.Tablets ? "true" : "false") << ",\n";
         out << "  \"StashBarScalePct\": "       << bar.ScalePct << ",\n";
         out << "  \"StashBarOpacityPct\": "     << bar.OpacityPct << ",\n";
         out << "  \"StashBarPosX\": "           << bar.PosX << ",\n";
@@ -97,6 +98,7 @@ struct CrafterSettings {
         readBool("StashBarShow",      bar.Show);
         readBool("StashBarMinimized", bar.Minimized);
         readBool("StashBarLocked",    bar.Locked);
+        readBool("StashBarTablets",   bar.Tablets);
         readInt("StashBarScalePct",   StashBar::kMinScalePct, StashBar::kMaxScalePct, bar.ScalePct);
         readInt("StashBarOpacityPct", 30, 100,   bar.OpacityPct);
         readInt("StashBarPosX",       0,  60000, bar.PosX);
@@ -121,6 +123,7 @@ public:
 
     void OnEnable(bool /*isGameAttached*/) override {
         BindImGui();
+        CraftLog::Open(DirectoryPath());
         m_s.Load(DirectoryPath(), m_bar.Settings());
         m_waystone.Load(DirectoryPath());
         m_tablet.Load(DirectoryPath());
@@ -186,7 +189,7 @@ public:
 
         const bool barShown = DrawStashBar(game);
         if (m_s.EnableWaystoneCrafter) m_waystone.DrawOverlay(ctx(), !barShown);
-        if (m_s.EnableTabletCrafter)   m_tablet.DrawOverlay(ctx());
+        if (m_s.EnableTabletCrafter)   m_tablet.DrawOverlay(ctx(), !barShown);
     }
 
 private:
@@ -197,7 +200,7 @@ private:
         }
     }
 
-    enum class Start { None, Pick, Craft, Sort, Tablet };
+    enum class Start { None, Pick, Craft, Sort, Tablet, TabletTake };
 
     bool IsRunning() const { return m_waystone.IsRunning() || m_tablet.IsRunning(); }
 
@@ -243,8 +246,11 @@ private:
         const bool gameInFront = game && GetForegroundWindow() == game;
         if (!gameInFront || Hotkeys::IsDown(VK_LBUTTON) || !m_bar.GameHasMouse()) {
             if (std::chrono::steady_clock::now() > m_pendingDeadline) {
+                const bool tablets = m_pending == Start::Tablet || m_pending == Start::TabletTake;
+                const char* text = "Not started: the game window did not get the focus back.";
                 m_pending = Start::None;
-                m_waystone.SetStatus("Not started: the game window did not get the focus back.");
+                if (tablets) m_tablet.SetStatus(text);
+                else         m_waystone.SetStatus(text);
             } else if (game && !gameInFront) {
                 SetForegroundWindow(game);
             }
@@ -253,25 +259,29 @@ private:
         const Start what = m_pending;
         m_pending = Start::None;
         switch (what) {
-        case Start::Pick:   m_waystone.StartPick(); break;
-        case Start::Craft:  m_waystone.Start();     break;
-        case Start::Sort:   m_waystone.StartSort(); break;
-        case Start::Tablet: m_tablet.Start();       break;
-        case Start::None:   break;
+        case Start::Pick:       m_waystone.StartPick(); break;
+        case Start::Craft:      m_waystone.Start();     break;
+        case Start::Sort:       m_waystone.StartSort(); break;
+        case Start::Tablet:     m_tablet.Start();       break;
+        case Start::TabletTake: m_tablet.StartTake();   break;
+        case Start::None:       break;
         }
     }
 
     bool DrawStashBar(HWND game) {
-        const auto info = m_waystone.GetBarInfo();
-        if (!m_s.EnableWaystoneCrafter || m_tablet.IsRunning() ||
-            !m_bar.ShouldShow(info, m_waystone.IsRunning())) {
+        StashBar::Source src{ m_waystone, m_tablet, {}, {} };
+        if (m_s.EnableWaystoneCrafter) src.MapInfo    = m_waystone.GetBarInfo();
+        if (m_s.EnableTabletCrafter)   src.TabletInfo = m_tablet.GetBarInfo();
+        const auto mode = m_bar.ChooseMode(src);
+        if (mode == StashBar::Mode::Hidden) {
             m_bar.Hide();
             return false;
         }
+        const bool tablets = mode == StashBar::Mode::Tablets;
         bool changed = false;
-        switch (m_bar.Draw(ctx(), game, m_waystone, info, changed)) {
-        case StashBar::Action::Craft: RequestStart(Start::Craft); break;
-        case StashBar::Action::Take:  RequestStart(Start::Pick);  break;
+        switch (m_bar.Draw(ctx(), game, mode, src, changed)) {
+        case StashBar::Action::Craft: RequestStart(tablets ? Start::Tablet : Start::Craft);    break;
+        case StashBar::Action::Take:  RequestStart(tablets ? Start::TabletTake : Start::Pick); break;
         case StashBar::Action::Sort:  RequestStart(Start::Sort);  break;
         case StashBar::Action::Stop:  StopAll("Stopped by button."); break;
         case StashBar::Action::None:  break;
@@ -326,7 +336,7 @@ private:
     void DrawStashBarCard() {
         auto& bar = m_bar.Settings();
         if (CardUi::BeginCard("##StashBarCard", "Stash Bar",
-                "Buttons under the stash grid. The bar shows while the stash is open and the open tab has maps.")) {
+                "Buttons under the stash grid. The bar shows while the stash is open and the open tab has maps or tablets, and on a currency tab when the inventory has some to craft.")) {
             ImGui::Checkbox("Show the bar", &bar.Show);
             ImGui::Checkbox("Minimized", &bar.Minimized);
             ImGui::Checkbox("Lock position and size", &bar.Locked);
@@ -403,6 +413,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "WaystoneTabletCrafter",
     "Waystone & Tablet Crafter",
-    "1.1.0",
+    "1.2.0",
     "satriop271",
     "Crafts waystones and precursor tablets, picks maps from the stash and sorts waystones into tabs.")

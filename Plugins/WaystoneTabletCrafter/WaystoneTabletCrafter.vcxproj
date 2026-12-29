@@ -98,6 +98,9 @@
     <ClInclude Include="CardUi.h" />
     <ClInclude Include="Hotkeys.h" />
     <ClInclude Include="StashBar.h" />
+    <ClInclude Include="CraftLog.h" />
+    <ClInclude Include="OrbUse.h" />
+    <ClInclude Include="ItemRect.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

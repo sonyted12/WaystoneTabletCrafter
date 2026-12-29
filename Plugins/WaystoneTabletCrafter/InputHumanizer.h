@@ -21,7 +21,7 @@ struct Config {
     int  DelayJitterPct = 25;  // ±% random jitter on delays (0..50)
     int  CursorMoveMs   = 70;  // Smooth cursor glide duration (0=instant, up to 250ms)
     int  ClickJitterPx  = 4;   // Safe ±px offset around target center (0..10)
-    int  HoldSettleMs   = 25;  // Click hold & Shift/Ctrl settle ms (12..60)
+    int  HoldSettleMs   = 25;  // Wait on the target before the click, and Shift/Ctrl settle, ms (12..60)
     int  MicroPausePct  = 4;   // % chance of a brief 220..450ms human hesitation (0..15)
 };
 
@@ -58,7 +58,7 @@ inline int EffectiveDelayMs(int localDelayMs, int extraMs = 0) {
     return (std::max)(75, base);
 }
 
-enum class ClickPhase { Idle, Glide, WaitModDown, WaitMouseUp, WaitModUp };
+enum class ClickPhase { Idle, Glide, Settle, WaitMouseUp, WaitModUp };
 
 struct ActiveClick {
     ClickPhase Phase = ClickPhase::Idle;
@@ -141,6 +141,18 @@ inline void Cancel() {
     s.Phase = ClickPhase::Idle;
 }
 
+// The cursor arrives and the modifiers go down first. The game needs a moment to see what is under the
+// cursor, so the button follows after SettleMs.
+inline void BeginSettle(ActiveClick& s, std::chrono::steady_clock::time_point now) {
+    SetCursorPos(s.Dst.x, s.Dst.y);
+    if (s.HoldShift || s.HoldCtrl) {
+        SendMods(s.HoldShift, s.HoldCtrl, false);
+        s.ModsHeld = true;
+    }
+    s.Phase    = ClickPhase::Settle;
+    s.PhaseEnd = now + std::chrono::milliseconds(s.SettleMs);
+}
+
 // Frame-driven non-blocking glide & click (zero Sleep() on DrawUI thread).
 // The plugin checks the stop keys before this and cancels.
 inline void Tick() {
@@ -159,24 +171,13 @@ inline void Tick() {
         SetCursorPos(static_cast<int>(std::lround(px)), static_cast<int>(std::lround(py)));
         if (u < 1.f) return;
 
-        SetCursorPos(s.Dst.x, s.Dst.y);
-        if (s.HoldShift || s.HoldCtrl) {
-            SendMods(s.HoldShift, s.HoldCtrl, false);
-            s.ModsHeld = true;
-            s.Phase    = ClickPhase::WaitModDown;
-            s.PhaseEnd = now + std::chrono::milliseconds(s.SettleMs);
-        } else {
-            SendMouseBtn(s.RightClick, false);
-            s.MouseHeld = true;
-            s.Phase     = ClickPhase::WaitMouseUp;
-            s.PhaseEnd  = now + std::chrono::milliseconds(s.HoldMs);
-        }
+        BeginSettle(s, now);
         return;
     }
 
     if (now < s.PhaseEnd) return;
 
-    if (s.Phase == ClickPhase::WaitModDown) {
+    if (s.Phase == ClickPhase::Settle) {
         SendMouseBtn(s.RightClick, false);
         s.MouseHeld = true;
         s.Phase     = ClickPhase::WaitMouseUp;
@@ -254,19 +255,8 @@ inline bool SendHumanClick(HWND gameHwnd, float clientX, float clientY, bool rig
         }
     }
 
-    // Instant move: begin modifier/mouse phase without blocking DrawUI.
-    SetCursorPos(dst.x, dst.y);
-    if (holdShift || holdCtrl) {
-        SendMods(holdShift, holdCtrl, false);
-        s.ModsHeld = true;
-        s.Phase    = ClickPhase::WaitModDown;
-        s.PhaseEnd = now + std::chrono::milliseconds(s.SettleMs);
-    } else {
-        SendMouseBtn(rightClick, false);
-        s.MouseHeld = true;
-        s.Phase     = ClickPhase::WaitMouseUp;
-        s.PhaseEnd  = now + std::chrono::milliseconds(s.HoldMs);
-    }
+    // Instant move.
+    BeginSettle(s, now);
     return true;
 }
 
