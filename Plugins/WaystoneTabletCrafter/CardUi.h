@@ -166,4 +166,18 @@ inline bool PrimaryButton(const char* label) {
     return clicked;
 }
 
+// A button that shows whether it is on.
+inline bool Chip(const char* label, bool on) {
+    if (on) {
+        ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.12f, 0.36f, 0.46f, 1.f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.16f, 0.44f, 0.56f, 1.f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive,  ImVec4(0.10f, 0.30f, 0.39f, 1.f));
+    } else {
+        ImGui::PushStyleColor(ImGuiCol_Text, kMutedText);
+    }
+    const bool clicked = ImGui::Button(label);
+    ImGui::PopStyleColor(on ? 3 : 1);
+    return clicked;
+}
+
 } // namespace CardUi

@@ -16,8 +16,11 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <map>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace TabletCrafter {
@@ -196,6 +199,14 @@ struct Config {
     }
 };
 
+// What the reforge cycle would do with a tablet. None: its type has no keep profile.
+enum class Fate { None, Keep, Reforge, Skip };
+struct Verdict {
+    Fate        What = Fate::None;
+    std::string Why;
+};
+using JudgeFn = std::function<Verdict(const PluginSDK::InventoryItem&, const PluginSDK::ItemMods&)>;
+
 struct TabletInfo {
     uintptr_t   Address      = 0;
     int         InventoryId  = 0;
@@ -217,6 +228,7 @@ struct TabletInfo {
     bool        TargetHit    = false;
     std::string MatchedSummary;
     std::string NextAction;
+    Verdict     Reforge;
 };
 
 // The kPick* kind of a tablet, 0 for a unique. An unidentified rare still needs work, so it is not full.
@@ -242,6 +254,10 @@ struct BarInfo {
     int  ToTake     = 0;
     int  HitMatches = 0;   // what Take finds with "Only hits" on
     int  BagFree    = 0;
+    int  Keep       = 0;   // what the reforge cycle would do with the stash tablets
+    int  Reforge[2]{};     // Magic, Rare
+    int  ToPick     = 0;   // the full sets of three among them that fit in the inventory
+    int  NoProfile  = 0;
     WaystoneCrafter::OrbStock Orbs;
     int  KindMatches[WaystoneCrafter::kPickKindCount]{}; // stash tablets per kind, hit or not
 };
@@ -439,6 +455,13 @@ public:
             }
         }
         b.ToTake = (std::min)(b.ToTake, m_bagFreeCells);
+        for (const auto& t : m_tablets) {
+            if (!t.InStash) continue;
+            if (t.Reforge.What == Fate::Keep) ++b.Keep;
+            if (t.Reforge.What == Fate::None) ++b.NoProfile;
+            if (t.Reforge.What == Fate::Reforge) ++b.Reforge[t.Rarity == 1 ? 0 : 1];
+        }
+        for (const auto& set : SetsToPick()) b.ToPick += set.second;
         return b;
     }
 
@@ -481,7 +504,29 @@ public:
         CraftLog::Line("--- Craft tablets: %d in reach", GetBarInfo().ToCraft);
     }
 
+    // Decides for every tablet of a scan what the reforge cycle would do with it.
+    void SetJudge(JudgeFn judge) { m_judge = std::move(judge); }
+    const std::vector<TabletInfo>& Tablets() const { return m_tablets; }
+
+    void SetType(const PluginSDK::Context* ctx, int type) {
+        m_cfg.TabletTypeFilter = std::clamp(type, 0, kTabletProfileCount);
+        if (m_cfg.TabletTypeFilter > 0) m_cfg.EditProfileIdx = m_cfg.TabletTypeFilter - 1;
+        if (ctx) ScanVisible(ctx);
+    }
+
+    // Takes the tablets to reforge from the open tab, in full sets of one type and rarity.
+    void StartPickReforge(const PluginSDK::Context* ctx) {
+        if (ctx) ScanVisible(ctx);
+        const auto sets = SetsToPick();
+        StartTake();
+        m_pickSets  = sets;
+        m_pickSetsOn = true;
+        m_status = "Picking tablets to reforge (" + Hotkeys::StopKeys() + " to stop)...";
+    }
+
     void StartTake() {
+        m_pickSetsOn   = false;
+        m_pickSets.clear();
         m_running      = false;
         m_taking       = true;
         m_state        = State::Idle;
@@ -614,12 +659,13 @@ public:
     }
 
     // showBanner is off while the stash bar shows the status itself.
-    void DrawOverlay(const PluginSDK::Context* ctx, bool showBanner) const {
+    void DrawOverlay(const PluginSDK::Context* ctx, bool showBanner, bool reforge = false) const {
         if (!ctx || (!m_cfg.ShowOverlay && !IsRunning())) return;
 
         ImDrawList* dl = ImGui::GetBackgroundDrawList();
         if (m_cfg.ShowOverlay && dl) {
             for (const auto& t : m_tablets) {
+                if (reforge) { DrawFate(dl, t); continue; }
                 if (!t.ForCraft || t.ScreenW < 8.f || t.ScreenH < 8.f) continue;
                 const ImVec2 p0(t.ScreenX, t.ScreenY);
                 const ImVec2 p1(t.ScreenX + t.ScreenW, t.ScreenY + t.ScreenH);
@@ -832,9 +878,45 @@ private:
         return "USE";
     }
 
+    static void DrawFate(ImDrawList* dl, const TabletInfo& t) {
+        if (!t.InStash || t.ScreenW < 8.f || t.ScreenH < 8.f) return;
+        if (t.Reforge.What != Fate::Keep && t.Reforge.What != Fate::Reforge) return;
+        const bool  keep  = t.Reforge.What == Fate::Keep;
+        const ImU32 color = keep ? IM_COL32(60, 240, 110, 245) : IM_COL32(255, 110, 90, 245);
+        const ImVec2 p0(t.ScreenX, t.ScreenY);
+        const ImVec2 p1(t.ScreenX + t.ScreenW, t.ScreenY + t.ScreenH);
+        dl->AddRect(p0, p1, color, 0.f, 0, 2.2f);
+        dl->AddRectFilled(ImVec2(p0.x, p1.y - 14.f), p1, IM_COL32(0, 0, 0, 205));
+        dl->AddText(ImVec2(p0.x + 2.f, p1.y - 14.f), color, keep ? "KEEP" : "RFG");
+    }
+
     bool MatchesTake(const TabletInfo& t, int kinds, bool onlyHits) const {
         return t.InStash && (TakeKindOf(t) & kinds) != 0 &&
                (m_cfg.TakeCorrupted || !t.IsCorrupted) && (!onlyHits || t.TargetHit);
+    }
+
+    using PickSets = std::map<std::pair<int, int>, int>;   // type and rarity -> tablets
+    static std::pair<int, int> SetKey(const TabletInfo& t) { return { t.ProfileIdx, t.Rarity }; }
+
+    bool WantedForSet(const TabletInfo& t) const {
+        if (!t.InStash || t.Reforge.What != Fate::Reforge) return false;
+        const auto set = m_pickSets.find(SetKey(t));
+        return set != m_pickSets.end() && set->second > 0;
+    }
+
+    // The bench takes three tablets of one type and rarity.
+    PickSets SetsToPick() const {
+        PickSets sets;
+        for (const auto& t : m_tablets) {
+            if (t.InStash && t.Reforge.What == Fate::Reforge) ++sets[SetKey(t)];
+        }
+        int room = m_bagFreeCells / 3;
+        for (auto& set : sets) {
+            const int trios = (std::min)(set.second / 3, room);
+            room -= trios;
+            set.second = trios * 3;
+        }
+        return sets;
     }
 
     // Ctrl + left-click moves one tablet per step, until the inventory is full or nothing matches.
@@ -844,7 +926,9 @@ private:
         m_lastScan = now;
         ScanVisible(ctx);
 
-        if (m_bagFreeCells == 0) {
+        const bool pickDone = m_pickSetsOn && std::all_of(m_pickSets.begin(), m_pickSets.end(),
+                                                          [](const auto& set) { return set.second <= 0; });
+        if (m_bagFreeCells == 0 && !pickDone) {
             Stop("Stopped: Inventory full (" + std::to_string(m_takenCount) + " taken).");
             return;
         }
@@ -857,7 +941,7 @@ private:
         }
 
         for (const auto& t : m_tablets) {
-            if (!MatchesTake(t, m_cfg.TakeKinds, m_cfg.TakeOnlyHits)) continue;
+            if (m_pickSetsOn ? !WantedForSet(t) : !MatchesTake(t, m_cfg.TakeKinds, m_cfg.TakeOnlyHits)) continue;
             if (m_takenAddrs.find(t.Address) != m_takenAddrs.end()) continue;
             if (!WaystoneCrafter::SendClientClick(gameHwnd, t.ScreenX + t.ScreenW * 0.5f, t.ScreenY + t.ScreenH * 0.5f,
                                                   false, false, true)) {
@@ -865,11 +949,16 @@ private:
                 return;
             }
             m_takenAddrs.insert(t.Address);
+            if (m_pickSetsOn) --m_pickSets[SetKey(t)];
             ++m_takenCount;
             m_status = "Taking tablets: " + std::to_string(m_takenCount) + " (" + t.BaseName + ")";
             ctx->Inventory.Scan(t.InventoryId);
             ctx->Inventory.Scan(1);
             m_nextStepAt = now + std::chrono::milliseconds(delayMs + 40);
+            return;
+        }
+        if (m_pickSetsOn) {
+            Stop("Done picking (" + std::to_string(m_takenCount) + " to reforge). Start the cycle, or reforge them at the bench.");
             return;
         }
         Stop("Done taking (" + std::to_string(m_takenCount) + " taken, no more matching tablets in this tab).");
@@ -1036,6 +1125,8 @@ private:
                     }
                 }
 
+                if (isStash && m_judge) t.Reforge = m_judge(it, mods);
+
                 t.NextAction = DecideNextAction(t, pr);
                 const int toCraft = t.NextAction.empty() ? 0 : 1;
                 if (isBag) m_allBagToCraft += toCraft;
@@ -1086,6 +1177,9 @@ private:
     int                                   m_takeBagFree  = -1; // free cells at the previous take
     int                                   m_takeNoMove   = 0;  // takes in a row that did not reach the bag
     std::unordered_set<uintptr_t>         m_takenAddrs;
+    JudgeFn                               m_judge;
+    bool                                  m_pickSetsOn = false; // Take works through m_pickSets
+    std::map<std::pair<int, int>, int>    m_pickSets;
 
     int                                   m_actionsDone = 0;
     uintptr_t                             m_stuckAddr = 0;

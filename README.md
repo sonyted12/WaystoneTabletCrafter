@@ -1,6 +1,6 @@
 # Waystone & Tablet Crafter
 
-A POE2Fixer plugin (Plugin SDK v6) that crafts waystones and precursor tablets with the currency you have in your inventory or open stash tab.
+A POE2Fixer plugin (Plugin SDK v6) that crafts waystones and precursor tablets with the currency you have in your inventory or open stash tab, and reforges the tablets you do not keep.
 
 ## Features
 
@@ -16,6 +16,13 @@ A POE2Fixer plugin (Plugin SDK v6) that crafts waystones and precursor tablets w
 - Target mod checklist, with HIT borders on matching tablets.
 - Transmutation, Augmentation, Alchemy, Regal and Exalted steps, each switchable per profile.
 - Take: moves matching tablets from the open stash tab until your inventory is full, by kind, by tablet type, or only the ones that hit your target mods.
+
+**Tablet Reforger** (POE2Fixer 366 or newer)
+
+- Saved keep profiles for each tablet type: the mods to keep, how many must match, must-have mods and minimum rolls.
+- One press takes the tablets that fit no profile out of the stash, reforges them in threes at the Forgemaster's Bench and puts the results back. Stand in your hideout with both in view.
+- Corrupted, sanctified, unidentified and unique tablets are left alone, and so are tablet types without a profile.
+- Reforging cannot be undone. The settings tab lists what would happen to each tablet in the open stash tab.
 
 **Stash bar**
 
@@ -38,6 +45,7 @@ These are the defaults. Change them in the General tab.
 | F7 | Start waystone crafting |
 | F9 | Start the stash tab sorter |
 | F10 | Start tablet crafting |
+| Not set | Start the reforge cycle |
 | F8 | Stop (Esc always stops too) |
 
 Crafting also stops when the game window loses focus.
@@ -77,3 +85,7 @@ The DLL is written to `x64\Release\Plugins\WaystoneTabletCrafter\`.
 ### Releases
 
 GitHub Actions builds every push to `main`. To publish a new version, raise the version in `POEFIXER_PLUGIN_INFO` (`Plugins/WaystoneTabletCrafter/WaystoneTabletCrafter.cpp`), add a section for it to `Plugins/WaystoneTabletCrafter/CHANGELOG.md`, and push. The release and its notes are created automatically.
+
+## License
+
+GPL-3.0, see [LICENSE](LICENSE). The reforge cycle in `Plugins/WaystoneTabletCrafter/reforge` is from [TabletReforge](https://github.com/POEFixer/TabletReforge), created by v1sualxD, based on Tablet Helper by Omer Faruk ARPA and maintained by POEFixer. The changes to it are listed in its [README](Plugins/WaystoneTabletCrafter/reforge/README.md).

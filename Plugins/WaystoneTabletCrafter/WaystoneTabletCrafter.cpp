@@ -1,6 +1,7 @@
 // Waystone & Tablet Crafter (POEFixer SDK v6)
 //   - Waystone Crafter: crafting, Map Picker and Stash Tab Sorter
 //   - Tablet Crafter: per-tablet-type profiles with a target mod checklist
+//   - Tablet Reforger: keep profiles, and the reforge cycle at the Forgemaster's Bench
 //   - Hotkeys and the stash bar start and stop them
 
 #include <plugin_sdk/PluginSDK.h>
@@ -11,6 +12,7 @@
 #include "InputHumanizer.h"
 #include "WaystoneCrafter.h"
 #include "TabletCrafter.h"
+#include "TabletReforger.h"
 #include "StashBar.h"
 
 #include <chrono>
@@ -26,6 +28,7 @@
 struct CrafterSettings {
     bool EnableWaystoneCrafter = true;
     bool EnableTabletCrafter   = true;
+    bool EnableTabletReforger  = true;
 
     void Save(const std::filesystem::path& dir, const StashBar::Config& bar) const {
         const auto p = dir / "config" / "settings.json";
@@ -40,17 +43,20 @@ struct CrafterSettings {
         out << "  \"KeyCraft\": "               << hk.Craft << ",\n";
         out << "  \"KeySort\": "                << hk.Sort << ",\n";
         out << "  \"KeyTablet\": "              << hk.Tablet << ",\n";
+        out << "  \"KeyReforge\": "             << hk.Reforge << ",\n";
         out << "  \"KeyStop\": "                << hk.Stop << ",\n";
         out << "  \"StashBarShow\": "           << (bar.Show ? "true" : "false") << ",\n";
         out << "  \"StashBarMinimized\": "      << (bar.Minimized ? "true" : "false") << ",\n";
         out << "  \"StashBarLocked\": "         << (bar.Locked ? "true" : "false") << ",\n";
         out << "  \"StashBarTablets\": "        << (bar.Tablets ? "true" : "false") << ",\n";
+        out << "  \"StashBarReforge\": "        << (bar.Reforge ? "true" : "false") << ",\n";
         out << "  \"StashBarScalePct\": "       << bar.ScalePct << ",\n";
         out << "  \"StashBarOpacityPct\": "     << bar.OpacityPct << ",\n";
         out << "  \"StashBarPosX\": "           << bar.PosX << ",\n";
         out << "  \"StashBarPosY\": "           << bar.PosY << ",\n";
         out << "  \"EnableWaystoneCrafter\": "  << (EnableWaystoneCrafter ? "true" : "false") << ",\n";
         out << "  \"EnableTabletCrafter\": "    << (EnableTabletCrafter   ? "true" : "false") << ",\n";
+        out << "  \"EnableTabletReforger\": "   << (EnableTabletReforger  ? "true" : "false") << ",\n";
         out << "  \"HumanizerEnabled\": "       << (hc.Enabled ? "true" : "false") << ",\n";
         out << "  \"HumanizerBaseDelayMs\": "   << hc.BaseDelayMs << ",\n";
         out << "  \"HumanizerJitterPct\": "     << hc.DelayJitterPct << ",\n";
@@ -94,11 +100,13 @@ struct CrafterSettings {
         readKey("KeyCraft",  true,  hk.Craft);
         readKey("KeySort",   true,  hk.Sort);
         readKey("KeyTablet", true,  hk.Tablet);
+        readKey("KeyReforge", true, hk.Reforge);
         readKey("KeyStop",   false, hk.Stop);
         readBool("StashBarShow",      bar.Show);
         readBool("StashBarMinimized", bar.Minimized);
         readBool("StashBarLocked",    bar.Locked);
         readBool("StashBarTablets",   bar.Tablets);
+        readBool("StashBarReforge",   bar.Reforge);
         readInt("StashBarScalePct",   StashBar::kMinScalePct, StashBar::kMaxScalePct, bar.ScalePct);
         readInt("StashBarOpacityPct", 30, 100,   bar.OpacityPct);
         readInt("StashBarPosX",       0,  60000, bar.PosX);
@@ -106,6 +114,7 @@ struct CrafterSettings {
         auto& hc = Humanizer::Get();
         readBool("EnableWaystoneCrafter", EnableWaystoneCrafter);
         readBool("EnableTabletCrafter",   EnableTabletCrafter);
+        readBool("EnableTabletReforger",  EnableTabletReforger);
         readBool("HumanizerEnabled",      hc.Enabled);
         readInt("HumanizerBaseDelayMs",   100, 600, hc.BaseDelayMs);
         readInt("HumanizerJitterPct",     0,   50,  hc.DelayJitterPct);
@@ -127,6 +136,11 @@ public:
         m_s.Load(DirectoryPath(), m_bar.Settings());
         m_waystone.Load(DirectoryPath());
         m_tablet.Load(DirectoryPath());
+        m_reforger.Load(DirectoryPath());
+        m_reforger.Enable(ctx());
+        m_tablet.SetJudge([this](const PluginSDK::InventoryItem& item, const PluginSDK::ItemMods& mods) {
+            return m_s.EnableTabletReforger ? m_reforger.Judge(item, mods) : TabletCrafter::Verdict{};
+        });
         ctx()->Log.Info("WaystoneTabletCrafter enabled");
     }
 
@@ -135,6 +149,7 @@ public:
         m_waystone.Stop();
         m_tablet.Stop();
         SaveSettings();
+        m_reforger.Disable(ctx());
         ctx()->Log.Info("WaystoneTabletCrafter disabled");
     }
 
@@ -142,6 +157,7 @@ public:
         m_s.Save(DirectoryPath(), m_bar.Settings());
         m_waystone.Save(DirectoryPath());
         m_tablet.Save(DirectoryPath());
+        m_reforger.Save();
     }
 
     void DrawSettings() override {
@@ -157,6 +173,16 @@ public:
                 m_tablet.DrawSettings(ctx());
                 ImGui::EndTabItem();
             }
+            if (UsesReforger() && ImGui::BeginTabItem("Tablet Reforger")) {
+                const int before = m_tablet.Settings().TabletTypeFilter;
+                int type = before;
+                if (m_reforger.DrawSettings(type, m_tablet.Tablets(), Hotkeys::Get().Reforge)) {
+                    StopAll("Stopped: the reforge cycle starts.");
+                    m_reforger.Start(ctx(), type);
+                }
+                if (type != before) m_tablet.SetType(ctx(), type);
+                ImGui::EndTabItem();
+            }
             if (ImGui::BeginTabItem("General")) {
                 DrawGeneralSettings();
                 ImGui::EndTabItem();
@@ -166,6 +192,18 @@ public:
     }
 
     void DrawUI() override {
+        // The cycle opens and closes the stash and sends its own clicks and scans, so nothing else of the
+        // plugin runs beside it.
+        BindImGui();
+        m_reforger.Tick(ctx());
+        m_reforger.DrawStatus(ctx());
+        if (m_reforger.Busy()) {
+            m_pending = Start::None;
+            m_bar.Hide();
+            ctx()->Overlay.SetWantsOverlayInput(false);
+            if (!PluginUi::IsCapturingHotkey() && Hotkeys::IsDown(Hotkeys::Get().Stop)) m_reforger.Stop();
+            return;
+        }
         if (!ctx()->Game.IsInGame()) {
             if (IsRunning()) StopAll("Stopped: not in game.");
             m_pending = Start::None;
@@ -173,7 +211,6 @@ public:
             ctx()->Overlay.SetWantsOverlayInput(false);
             return;
         }
-        BindImGui();
 
         const HWND game = ctx()->Game.GetGameWindow();
         HandleHotkeys(game);
@@ -189,7 +226,7 @@ public:
 
         const bool barShown = DrawStashBar(game);
         if (m_s.EnableWaystoneCrafter) m_waystone.DrawOverlay(ctx(), !barShown);
-        if (m_s.EnableTabletCrafter)   m_tablet.DrawOverlay(ctx(), !barShown);
+        if (m_s.EnableTabletCrafter)   m_tablet.DrawOverlay(ctx(), !barShown, m_bar.Settings().Reforge && UsesReforger());
     }
 
 private:
@@ -200,7 +237,10 @@ private:
         }
     }
 
-    enum class Start { None, Pick, Craft, Sort, Tablet, TabletTake };
+    enum class Start { None, Pick, Craft, Sort, Tablet, TabletTake, Reforge, ReforgePick };
+
+    // The reforger shares the tablet list and the type filter with the crafter.
+    bool UsesReforger() const { return m_s.EnableTabletCrafter && m_s.EnableTabletReforger; }
 
     bool IsRunning() const { return m_waystone.IsRunning() || m_tablet.IsRunning(); }
 
@@ -217,15 +257,16 @@ private:
         if (stopDown && (IsRunning() || m_pending != Start::None)) StopAll("Emergency stop (hotkey).");
 
         struct Binding { int Vk; Start What; bool Enabled; };
-        const Binding bindings[] = {
+        const Binding bindings[kBindings] = {
             { hk.Pick,   Start::Pick,   m_s.EnableWaystoneCrafter },
             { hk.Craft,  Start::Craft,  m_s.EnableWaystoneCrafter },
             { hk.Sort,   Start::Sort,   m_s.EnableWaystoneCrafter },
             { hk.Tablet, Start::Tablet, m_s.EnableTabletCrafter },
+            { hk.Reforge, Start::Reforge, UsesReforger() },
         };
         const bool canStart = !capturing && !stopDown && !IsRunning() && m_pending == Start::None &&
                               game && GetForegroundWindow() == game;
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < kBindings; ++i) {
             const bool down = Hotkeys::IsDown(bindings[i].Vk);
             if (down && !m_keyWasDown[i] && canStart && bindings[i].Enabled && m_pending == Start::None) {
                 RequestStart(bindings[i].What);
@@ -246,7 +287,7 @@ private:
         const bool gameInFront = game && GetForegroundWindow() == game;
         if (!gameInFront || Hotkeys::IsDown(VK_LBUTTON) || !m_bar.GameHasMouse()) {
             if (std::chrono::steady_clock::now() > m_pendingDeadline) {
-                const bool tablets = m_pending == Start::Tablet || m_pending == Start::TabletTake;
+                const bool tablets = m_pending != Start::Pick && m_pending != Start::Craft && m_pending != Start::Sort;
                 const char* text = "Not started: the game window did not get the focus back.";
                 m_pending = Start::None;
                 if (tablets) m_tablet.SetStatus(text);
@@ -264,6 +305,8 @@ private:
         case Start::Sort:       m_waystone.StartSort(); break;
         case Start::Tablet:     m_tablet.Start();       break;
         case Start::TabletTake: m_tablet.StartTake();   break;
+        case Start::ReforgePick: m_tablet.StartPickReforge(ctx()); break;
+        case Start::Reforge:    m_reforger.Start(ctx(), m_tablet.Settings().TabletTypeFilter); break;
         case Start::None:       break;
         }
     }
@@ -272,6 +315,7 @@ private:
         StashBar::Source src{ m_waystone, m_tablet, {}, {} };
         if (m_s.EnableWaystoneCrafter) src.MapInfo    = m_waystone.GetBarInfo();
         if (m_s.EnableTabletCrafter)   src.TabletInfo = m_tablet.GetBarInfo();
+        if (UsesReforger())            src.Reforger   = &m_reforger;
         const auto mode = m_bar.ChooseMode(src);
         if (mode == StashBar::Mode::Hidden) {
             m_bar.Hide();
@@ -283,6 +327,8 @@ private:
         case StashBar::Action::Craft: RequestStart(tablets ? Start::Tablet : Start::Craft);    break;
         case StashBar::Action::Take:  RequestStart(tablets ? Start::TabletTake : Start::Pick); break;
         case StashBar::Action::Sort:  RequestStart(Start::Sort);  break;
+        case StashBar::Action::Reforge:     RequestStart(Start::Reforge);     break;
+        case StashBar::Action::PickReforge: RequestStart(Start::ReforgePick); break;
         case StashBar::Action::Stop:  StopAll("Stopped by button."); break;
         case StashBar::Action::None:  break;
         }
@@ -315,14 +361,15 @@ private:
             DrawHotkeyRow("Craft waystones", "##hkCraft",  hk.Craft,  true);
             DrawHotkeyRow("Sort tab",        "##hkSort",   hk.Sort,   true);
             DrawHotkeyRow("Craft tablets",   "##hkTablet", hk.Tablet, true);
+            DrawHotkeyRow("Reforge tablets", "##hkReforge", hk.Reforge, true);
             DrawHotkeyRow("Stop",            "##hkStop",   hk.Stop,   false);
             ImGui::SameLine();
             ImGui::TextColored(CardUi::kMutedText, "+ Esc, always");
 
-            const int keys[] = { hk.Pick, hk.Craft, hk.Sort, hk.Tablet, hk.Stop };
+            const int keys[] = { hk.Pick, hk.Craft, hk.Sort, hk.Tablet, hk.Reforge, hk.Stop };
             bool shared = false;
-            for (int i = 0; i < 5; ++i) {
-                for (int j = i + 1; j < 5; ++j) shared = shared || (keys[i] != 0 && keys[i] == keys[j]);
+            for (int i = 0; i < 6; ++i) {
+                for (int j = i + 1; j < 6; ++j) shared = shared || (keys[i] != 0 && keys[i] == keys[j]);
             }
             if (shared) ImGui::TextColored(CardUi::kAccentAmber, "Two actions share a key. Only the upper one starts.");
             if (m_keyRejected) {
@@ -366,7 +413,13 @@ private:
             }
             if (ImGui::Checkbox("Tablet Crafter", &m_s.EnableTabletCrafter) && !m_s.EnableTabletCrafter) {
                 m_tablet.Stop();
+                m_reforger.Stop();
             }
+            ImGui::BeginDisabled(!m_s.EnableTabletCrafter);
+            if (ImGui::Checkbox("Tablet Reforger", &m_s.EnableTabletReforger) && !m_s.EnableTabletReforger) {
+                m_reforger.Stop();
+            }
+            ImGui::EndDisabled();
         }
         CardUi::EndCard();
 
@@ -394,11 +447,13 @@ private:
 
     CrafterSettings          m_s;
     WaystoneCrafter::Crafter m_waystone;
+    static constexpr int     kBindings = 5;
     TabletCrafter::Crafter   m_tablet;
+    TabletReforger::Reforger m_reforger;
     StashBar::Bar            m_bar;
     Start                    m_pending = Start::None;
     std::chrono::steady_clock::time_point m_pendingDeadline{};
-    bool                     m_keyWasDown[4]{};
+    bool                     m_keyWasDown[kBindings]{};
     bool                     m_keyRejected = false;
 };
 
@@ -413,6 +468,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "WaystoneTabletCrafter",
     "Waystone & Tablet Crafter",
-    "1.2.0",
+    "1.3.0",
     "satriop271",
-    "Crafts waystones and precursor tablets, picks maps from the stash and sorts waystones into tabs.")
+    "Crafts waystones and precursor tablets, reforges the tablets you do not keep, picks maps from the stash and sorts waystones into tabs.")

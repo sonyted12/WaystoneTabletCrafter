@@ -19,6 +19,7 @@ struct Config {
     int Craft  = VK_F7;
     int Sort   = VK_F9;
     int Tablet = VK_F10;
+    int Reforge = 0;       // the reforge cycle cannot be undone, so no key until the user picks one
     int Stop   = VK_F8;
 };
 
