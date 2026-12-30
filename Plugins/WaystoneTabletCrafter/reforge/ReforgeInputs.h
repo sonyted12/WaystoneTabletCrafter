@@ -4,8 +4,8 @@
 // tests/ReforgeInputsTests.cpp drives it.
 // - A tablet in the bag is a reforge INPUT only when this cycle withdrew it after its Sanctified check, or
 //   produced it: the host's reading may not show the Sanctified state (the SDK has no such flag; the marker
-//   lives in the tooltip and the copied text). A tablet that was in the bag at Start goes back to the stash
-//   first (ReturnsToStash) and is checked when it is withdrawn again.
+//   lives in the tooltip and the copied text). A tablet that was in the bag at Start stays there and is never
+//   an input (StaysInBag; the original returns it to the stash).
 // - A selected keep id the catalog does not know (saved by another plugin version, a hand-edited file) counts
 //   as present on every tablet (KeepRuleUnknownPresent).
 // - A game patch that renames a mod leaves the saved keep id known to the catalog while the tablet carries a
@@ -236,8 +236,20 @@ inline const ReforgeItem* FindPlannedTablet(const std::map<uintptr_t, ReforgeIte
     return found;
 }
 
-// A bag tablet that goes back to the stash: every one that is no reforge input of this cycle (at Start: all
-// of them).
-inline bool ReturnsToStash(bool looksLikeTablet, bool reforgeInput) { return looksLikeTablet && !reforgeInput; }
+// A bag tablet that stays in the bag: it was there at Start, or it is a result that fits a keep profile, so
+// that the player finds the good ones in one place.
+inline bool StaysInBag(const ReforgeItem& item, const TabletHelper::ParsedTablet* parsed,
+                       const std::vector<TypeConfig>& rules, const CycleExclusions& exclusions) {
+    if (exclusions.IsHeld(item)) return true;
+    if (!exclusions.IsResult(item) || !item.identified || !parsed) return false;
+    const std::string category = TabletCategory(item);
+    const auto rule = std::find_if(rules.begin(), rules.end(), [&](const TypeConfig& t) { return t.key == category; });
+    return rule != rules.end() && rule->enabled && KeepFilterKeeps(*rule, *parsed, category);
+}
+
+// A bag tablet that goes back to the stash: every other one that is no reforge input of this cycle.
+inline bool ReturnsToStash(bool looksLikeTablet, bool reforgeInput, bool stays) {
+    return looksLikeTablet && !reforgeInput && !stays;
+}
 
 } // namespace TabletReforge

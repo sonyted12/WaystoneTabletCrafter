@@ -294,6 +294,8 @@ public:
 
     void Start(const PluginSDK::Context* ctx, int type) {
         if (Busy() || !CanStart(type)) return;
+        m_logged[0].clear();
+        m_logged[1].clear();
         const auto timing = TabletReforgeDefaults::TimingForSpeed(m_cfg.Speed);
         m_cycle.RequestStashCycle(ctx, Rules(type), m_cfg.RarityMask(), timing.transferDelayMs,
                                   timing.inputPulseMs, m_cfg.StashTab);
@@ -303,13 +305,16 @@ public:
     }
 
     void Stop() {
-        if (Busy()) m_cycle.Stop(TabletReforgeText::TrF("stop_esc"));
+        if (!Busy()) return;
+        CraftLog::Line("cycle: stopped by the Stop key or button");
+        m_cycle.Stop(TabletReforgeText::TrF("stop_esc"));
     }
 
     // Every frame, also out of game: the cycle ends itself there.
     void Tick(const PluginSDK::Context* ctx) {
         const bool before = Busy();
         m_cycle.Tick(ctx, m_dir);
+        if (before) LogStatus();
         if (m_cycle.Busy()) {
             m_drawing.Drawn(Clock::now());
             SubscribeFrames(ctx);
@@ -326,36 +331,41 @@ public:
         if (type < 0 || !m_cfg.HasProfile(type)) return { Fate::None, "No profile" };
         if (!mods.Valid)         return { Fate::Skip, "Not read yet" };
         if (!mods.IsIdentified)  return { Fate::Skip, "Skipped: not identified" };
-        if (mods.IsCorrupted)    return { Fate::Skip, "Skipped: corrupted" };
-        if (mods.Rarity != 1 && mods.Rarity != 2) return { Fate::Skip, "Skipped: normal or unique" };
         const auto parsed = ParseTabletMods(item.Path, item.BaseTypeName, mods);
-        const auto& profiles = m_cfg.Profiles[type];
-        if (!parsed.modsRead || UnplacedExplicitMod(parsed, kTypeKeys[type])) {
-            return { Fate::Keep, "Keep: has a mod that is not in the list" };
-        }
+
+        TabletCrafter::Verdict v;
         char text[96];
-        if (const KeepProfile* p = TabletHelperConfig::KeepingProfile(profiles, parsed, kTypeKeys[type])) {
-            std::snprintf(text, sizeof(text), "Keep: %s (%d of %d)", p->name.c_str(),
-                          TabletHelperConfig::MatchedMods(*p, parsed, kTypeKeys[type]), static_cast<int>(p->mods.size()));
-            return { Fate::Keep, text };
+        const KeepProfile* keeps = nullptr;
+        if (parsed.modsRead) {
+            keeps = TabletHelperConfig::KeepingProfile(m_cfg.Profiles[type], parsed, kTypeKeys[type]);
+            const KeepProfile* closest = keeps ? keeps : ClosestProfile(type, parsed);
+            v.Fits    = keeps != nullptr;
+            v.Matched = closest ? TabletHelperConfig::MatchedMods(*closest, parsed, kTypeKeys[type]) : 0;
+            v.Of      = closest ? static_cast<int>(closest->mods.size()) : 0;
+        }
+        const auto is = [&](Fate fate, const char* why) { v.What = fate; v.Why = why; return v; };
+        if (mods.IsCorrupted)    return is(Fate::Skip, "Skipped: corrupted");
+        if (mods.Rarity != 1 && mods.Rarity != 2) return is(Fate::Skip, "Skipped: normal or unique");
+        if (!parsed.modsRead || UnplacedExplicitMod(parsed, kTypeKeys[type])) {
+            return is(Fate::Keep, "Keep: has a mod that is not in the list");
+        }
+        if (keeps) {
+            std::snprintf(text, sizeof(text), "Keep: %s (%d of %d)", keeps->name.c_str(), v.Matched, v.Of);
+            return is(Fate::Keep, text);
         }
         if ((m_cfg.RarityMask() & (1 << mods.Rarity)) == 0) {
-            return { Fate::Skip, mods.Rarity == 1 ? "Skipped: Magic is off" : "Skipped: Rare is off" };
+            return is(Fate::Skip, mods.Rarity == 1 ? "Skipped: Magic is off" : "Skipped: Rare is off");
         }
         if (parsed.usesLeft < m_cfg.MinUses) {
             std::snprintf(text, sizeof(text), "Skipped: %d uses left", parsed.usesLeft);
-            return { Fate::Skip, text };
+            return is(Fate::Skip, text);
         }
-        int best = 0;
-        for (const auto& p : profiles) {
-            if (p.Usable()) best = (std::max)(best, TabletHelperConfig::MatchedMods(p, parsed, kTypeKeys[type]));
-        }
-        std::snprintf(text, sizeof(text), "Reforge (%d matched)", best);
-        return { Fate::Reforge, text };
+        std::snprintf(text, sizeof(text), "Reforge (%d matched)", v.Matched);
+        return is(Fate::Reforge, text);
     }
 
     // The cycle's status in the top-left corner. It never takes the mouse while the cycle clicks.
-    void DrawStatus(const PluginSDK::Context* ctx) {
+    void DrawStatus(const PluginSDK::Context* ctx, int bagKeep, int bagPartly) {
         const auto now = Clock::now();
         const bool active = Busy();
         if (active) { m_shown = true; m_lastActive = now; }
@@ -373,7 +383,12 @@ public:
         ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30.f);
         ImGui::TextColored(CardUi::kAccentAmber, "Tablet Reforger");
         ImGui::TextUnformatted(Status().c_str());
-        if (active) ImGui::TextColored(CardUi::kMutedText, "%s stops", Hotkeys::StopKeys().c_str());
+        if (active) {
+            ImGui::TextColored(CardUi::kMutedText, "%s stops", Hotkeys::StopKeys().c_str());
+        } else if (bagKeep + bagPartly > 0) {
+            ImGui::TextColored(CardUi::kAccentGreen, "In your inventory: %d to keep, %d with some of your mods.",
+                               bagKeep, bagPartly);
+        }
         ImGui::PopTextWrapPos();
     }
 
@@ -392,6 +407,26 @@ public:
     }
 
 private:
+    // The switched-on profile with the most matching mods.
+    const KeepProfile* ClosestProfile(int type, const TabletHelper::ParsedTablet& parsed) const {
+        const KeepProfile* best = nullptr;
+        int most = 0;
+        for (const auto& p : m_cfg.Profiles[type]) {
+            const int matched = p.Usable() ? TabletHelperConfig::MatchedMods(p, parsed, kTypeKeys[type]) : 0;
+            if (matched > most) { most = matched; best = &p; }
+        }
+        return best;
+    }
+
+    // Every new step of the cycle, for finding out why a run stopped. Two texts that take turns count once.
+    void LogStatus() {
+        const std::string status = Status();
+        if (status == m_logged[0] || status == m_logged[1]) return;
+        CraftLog::Line("cycle: %s", status.c_str());
+        m_logged[1] = std::move(m_logged[0]);
+        m_logged[0] = status;
+    }
+
     std::filesystem::path SettingsPath() const { return m_dir / "config" / "tablet_reforge.json"; }
 
     std::vector<TabletHelperConfig::TypeConfig> Rules(int type) const {
@@ -480,8 +515,9 @@ private:
             CardUi::HelpMarker("The Fragment stash tab that has the Tablets page. Leave it empty to find it by its name.");
             ImGui::EndDisabled();
             Wrapped(CardUi::kMutedText,
-                "Stand in your hideout with your stash and the Forgemaster's Bench in view. All tablets in your "
-                "inventory go to the stash first; other items stay. Keep plenty of inventory slots free.");
+                "Stand in your hideout with your stash and the Forgemaster's Bench in view. Tablets in your "
+                "inventory stay there and are not reforged. Good results stay in the inventory too, the others go "
+                "back to the stash.");
             Wrapped(CardUi::kAccentAmber, "Reforging cannot be undone. Check the list below before the first run.");
             if (!m_fileNote.empty()) Wrapped(CardUi::kAccentAmber, m_fileNote.c_str());
         }
@@ -771,6 +807,7 @@ private:
     std::filesystem::path                           m_dir;
     std::string                                     m_saved;      // the text of the settings file
     std::string                                     m_fileNote;
+    std::string                                     m_logged[2];   // the last two lines of LogStatus
     bool                                            m_canSave = false;
     std::vector<TabletCrafter::ModDef>              m_defs;
     std::array<std::vector<ListMod>, kTabletProfileCount> m_lists;

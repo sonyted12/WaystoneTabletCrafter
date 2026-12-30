@@ -77,8 +77,13 @@ public:
     bool AddResult(const ReforgeItem& item) { return Add(results_, item); }
     bool IsSanctified(const ReforgeItem& item) const { return Has(sanctified_, item); }
     bool IsResult(const ReforgeItem& item) const { return Has(results_, item); }
-    bool Excluded(const ReforgeItem& item) const { return IsSanctified(item) || IsResult(item); }
-    void Clear() { sanctified_.clear(); results_.clear(); }
+    // Waystone & Tablet Crafter: the tablets that were in the bag at Start. They stay there.
+    void AddHeld(const ReforgeItem& item) { if (!Add(held_, item)) heldUnread_.push_back(item.address); }
+    bool IsHeld(const ReforgeItem& item) const {
+        return Has(held_, item) || std::find(heldUnread_.begin(), heldUnread_.end(), item.address) != heldUnread_.end();
+    }
+    bool Excluded(const ReforgeItem& item) const { return IsSanctified(item) || IsResult(item) || Has(held_, item); }
+    void Clear() { sanctified_.clear(); results_.clear(); held_.clear(); heldUnread_.clear(); }
     size_t SanctifiedCount() const { return sanctified_.size(); }
     size_t ResultCount() const { return results_.size(); }
 
@@ -93,7 +98,8 @@ private:
         const std::string print = Fingerprint(item);
         return !print.empty() && std::find(set.begin(), set.end(), print) != set.end();
     }
-    std::vector<std::string> sanctified_, results_;
+    std::vector<std::string> sanctified_, results_, held_;
+    std::vector<uintptr_t> heldUnread_;   // no mods were read, so only the address tells them
 };
 
 // The reading can tell `item` from every tablet like it: no tablet of the reading with the same

@@ -4,6 +4,7 @@
 // (Tick). Every host read costs frame time, so idle ticks read nothing and the cycle keeps its readings per
 // item (mods) and per page (the Tablet stash UI). Every input goes through SendInput behind the guards of
 // CycleGuards.h.
+#include "../CraftLog.h"
 #include "ItemRects.h"
 #include "TabletEligibility.h"
 #include "InventoryContents.h"
@@ -2225,6 +2226,10 @@ class TabletReforgeController {
     // (TabletReforgeGuards::DecideHoverLost).
     void HoverLost(Clock::time_point now) {
         if (TabletReforgeGuards::DecideHoverLost(hoverPaused_) == TabletReforgeGuards::HoverLoss::Stop) {
+            POINT cursor{};
+            ::GetCursorPos(&cursor);
+            CraftLog::Line("cycle: the cursor is at %ld,%ld, the tablet at %ld,%ld", cursor.x, cursor.y,
+                           hoverScreen_.x, hoverScreen_.y);
             Stop(Msg::TrF("stop_hover_moved"));
             return;
         }
@@ -2296,12 +2301,17 @@ class TabletReforgeController {
         }
         return !PlanReforge(std::move(candidates)).empty();
     }
-    // At Start this is every tablet of the bag: none was checked for Sanctified, so each is taken out again,
-    // with the stash checks, if it qualifies (ReforgeInputs.h ReturnsToStash).
+    // Waystone & Tablet Crafter: what was in the bag at Start and the results that fit a keep profile stay
+    // (ReforgeInputs.h StaysInBag).
+    bool BagTabletStays(const ReforgeItem& item) const {
+        const auto parsed = parsedCache_.find(item.address);
+        return StaysInBag(item, parsed == parsedCache_.end() ? nullptr : &parsed->second, stashTypeRules_, exclusions_);
+    }
     bool BagTabletReturns(const std::map<uintptr_t, ReforgeItem>& bag, const PluginSDK::InventoryItem& item) const {
         const auto identity = bag.find(item.Address);
         const bool input = identity != bag.end() && ReforgeCandidate(identity->second, stashRarityMask_, stashTypeRules_);
-        return ReturnsToStash(LooksLikeTablet(item.Path, item.BaseTypeName), input);
+        const bool stays = identity != bag.end() && BagTabletStays(identity->second);
+        return ReturnsToStash(LooksLikeTablet(item.Path, item.BaseTypeName), input, stays);
     }
     std::optional<uintptr_t> FirstBagTabletToReturn(const PluginSDK::Context* c,
         const PluginSDK::InventorySnapshot& snapshot) {
@@ -2325,8 +2335,8 @@ class TabletReforgeController {
         status_ = std::move(message);
     }
     // Runs once the Tablet stash is open with its Tablets subtab found, whether it was open at Start or the
-    // cycle opened it: every bag tablet goes back to the stash before the scan, and a bag without a free cell
-    // is refused. Returns without a change of step while the bag's reading or grid is not there yet.
+    // cycle opened it: every tablet in the bag is remembered, so that it stays there untouched, and a bag
+    // without room for a trio is refused. Returns without a change of step while the bag's reading or grid is not there yet.
     void RunStartChecks(const PluginSDK::Context* c, Clock::time_point now) {
         const auto snapshot = ReadBag(c);
         if (!snapshot.Supported) { Stop(Msg::TrF("stop_no_snapshots")); return; }
@@ -2341,11 +2351,11 @@ class TabletReforgeController {
         }
         stashInputMode_ = true; stashUiCategory_ = stashUiPage_ = -1;
         stashStartChecked_ = true;
-        if (FirstBagTabletToReturn(c, snapshot)) {
-            BeginBagTabletReturn(c, Msg::TrF("status_return_filtered_before_scan"));
-            return;
+        for (const auto& [address, item] : Bag(c, snapshot.Value, snapshot.AreaChangeCounter, snapshot.ScanStamp)) {
+            (void)address;
+            if (LooksLikeTablet(item.path, item.baseType)) exclusions_.AddHeld(item);
         }
-        // No tablet is left in the bag here. The other items stay in it, so a trio must fit beside them.
+        // Everything in the bag stays in it, so a trio must fit beside it.
         if (FreeInventoryCells(snapshot.Value) < 3) {
             Stop(Msg::TrF("stop_bag_no_free_cell"));
             return;
@@ -3423,7 +3433,8 @@ class TabletReforgeController {
             const auto tablet = std::find_if(snapshot.Value.Items.begin(), snapshot.Value.Items.end(), [&](const auto& entry) {
                 if (!bag.contains(entry.Address)) return false;
                 // Waystone & Tablet Crafter: only tablets go back. The original empties the whole bag.
-                if (!stashDepositIneligibleOnly_) return LooksLikeTablet(entry.Path, entry.BaseTypeName);
+                if (!stashDepositIneligibleOnly_)
+                    return LooksLikeTablet(entry.Path, entry.BaseTypeName) && !BagTabletStays(bag.at(entry.Address));
                 return BagTabletReturns(bag, entry);
             });
             if (tablet == snapshot.Value.Items.end()) {
@@ -3466,8 +3477,8 @@ class TabletReforgeController {
                 return;
             }
             stashDepositRetries_ = 0;
-            status_ = Msg::TrF("status_returning_count", { { "count", std::to_string(std::count_if(bag.begin(), bag.end(), [](const auto& entry) {
-                return LooksLikeTablet(entry.second.path, entry.second.baseType);
+            status_ = Msg::TrF("status_returning_count", { { "count", std::to_string(std::count_if(bag.begin(), bag.end(), [&](const auto& entry) {
+                return LooksLikeTablet(entry.second.path, entry.second.baseType) && !BagTabletStays(entry.second);
             })) } });
             stashExpectedBag_ = bag; stashDepositItem_ = tablet->Address; stashBagStamp_ = snapshot.ScanStamp;
             stashStage_ = StashStage::WaitDeposit; stashActionAt_ = now; RequestScan(c, 1); return;

@@ -524,6 +524,13 @@ private:
             ImGui::TextColored(CardUi::kMutedText, "%d without a profile", info.NoProfile);
         }
         InventoryText(info.BagFree);
+        if (info.BagKeep + info.BagPartly > 0) {
+            ImGui::TextColored(CardUi::kMutedText, "Inventory:");
+            ImGui::SameLine();
+            ImGui::TextColored(CardUi::kAccentGreen, "%d keep", info.BagKeep);
+            ImGui::SameLine();
+            ImGui::TextColored(CardUi::kAccentAmber, "%d with some of your mods", info.BagPartly);
+        }
         if (!ready) {
             ImGui::TextColored(CardUi::kAccentAmber, cfg.RarityMask() == 0
                 ? "Choose Magic or Rare." : "No keep profile yet: add one in the plugin's Tablet Reforger tab.");

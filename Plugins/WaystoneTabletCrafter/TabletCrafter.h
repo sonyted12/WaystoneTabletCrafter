@@ -204,6 +204,10 @@ enum class Fate { None, Keep, Reforge, Skip };
 struct Verdict {
     Fate        What = Fate::None;
     std::string Why;
+    // How the tablet fits the keep profiles, also when the cycle would skip it.
+    bool        Fits    = false;
+    int         Matched = 0;     // of the profile that fits, or of the closest one
+    int         Of      = 0;
 };
 using JudgeFn = std::function<Verdict(const PluginSDK::InventoryItem&, const PluginSDK::ItemMods&)>;
 
@@ -229,6 +233,14 @@ struct TabletInfo {
     std::string MatchedSummary;
     std::string NextAction;
     Verdict     Reforge;
+};
+
+// A tablet in the inventory that has wanted mods.
+struct BagMark {
+    float X = 0.f, Y = 0.f, W = 0.f, H = 0.f;
+    bool  Fits    = false;
+    int   Matched = 0;
+    int   Of      = 0;
 };
 
 // The kPick* kind of a tablet, 0 for a unique. An unidentified rare still needs work, so it is not full.
@@ -258,6 +270,8 @@ struct BarInfo {
     int  Reforge[2]{};     // Magic, Rare
     int  ToPick     = 0;   // the full sets of three among them that fit in the inventory
     int  NoProfile  = 0;
+    int  BagKeep    = 0;   // inventory tablets that fit a keep profile
+    int  BagPartly  = 0;   // inventory tablets with some of the mods of one
     WaystoneCrafter::OrbStock Orbs;
     int  KindMatches[WaystoneCrafter::kPickKindCount]{}; // stash tablets per kind, hit or not
 };
@@ -461,6 +475,7 @@ public:
             if (t.Reforge.What == Fate::None) ++b.NoProfile;
             if (t.Reforge.What == Fate::Reforge) ++b.Reforge[t.Rarity == 1 ? 0 : 1];
         }
+        for (const auto& mark : m_bagMarks) ++(mark.Fits ? b.BagKeep : b.BagPartly);
         for (const auto& set : SetsToPick()) b.ToPick += set.second;
         return b;
     }
@@ -664,6 +679,9 @@ public:
 
         ImDrawList* dl = ImGui::GetBackgroundDrawList();
         if (m_cfg.ShowOverlay && dl) {
+            if (reforge) {
+                for (const auto& mark : m_bagMarks) DrawBagMark(dl, mark);
+            }
             for (const auto& t : m_tablets) {
                 if (reforge) { DrawFate(dl, t); continue; }
                 if (!t.ForCraft || t.ScreenW < 8.f || t.ScreenH < 8.f) continue;
@@ -878,16 +896,26 @@ private:
         return "USE";
     }
 
+    static void DrawBagMark(ImDrawList* dl, const BagMark& m) {
+        if (m.W < 8.f || m.H < 8.f) return;
+        char part[16];
+        std::snprintf(part, sizeof(part), "%d/%d", m.Matched, m.Of);
+        DrawTag(dl, ImVec2(m.X, m.Y), ImVec2(m.X + m.W, m.Y + m.H),
+                m.Fits ? IM_COL32(60, 240, 110, 245) : IM_COL32(255, 200, 60, 245), m.Fits ? "KEEP" : part);
+    }
+
+    static void DrawTag(ImDrawList* dl, const ImVec2& p0, const ImVec2& p1, ImU32 color, const char* text) {
+        dl->AddRect(p0, p1, color, 0.f, 0, 2.2f);
+        dl->AddRectFilled(ImVec2(p0.x, p1.y - 14.f), p1, IM_COL32(0, 0, 0, 205));
+        dl->AddText(ImVec2(p0.x + 2.f, p1.y - 14.f), color, text);
+    }
+
     static void DrawFate(ImDrawList* dl, const TabletInfo& t) {
         if (!t.InStash || t.ScreenW < 8.f || t.ScreenH < 8.f) return;
         if (t.Reforge.What != Fate::Keep && t.Reforge.What != Fate::Reforge) return;
         const bool  keep  = t.Reforge.What == Fate::Keep;
-        const ImU32 color = keep ? IM_COL32(60, 240, 110, 245) : IM_COL32(255, 110, 90, 245);
-        const ImVec2 p0(t.ScreenX, t.ScreenY);
-        const ImVec2 p1(t.ScreenX + t.ScreenW, t.ScreenY + t.ScreenH);
-        dl->AddRect(p0, p1, color, 0.f, 0, 2.2f);
-        dl->AddRectFilled(ImVec2(p0.x, p1.y - 14.f), p1, IM_COL32(0, 0, 0, 205));
-        dl->AddText(ImVec2(p0.x + 2.f, p1.y - 14.f), color, keep ? "KEEP" : "RFG");
+        DrawTag(dl, ImVec2(t.ScreenX, t.ScreenY), ImVec2(t.ScreenX + t.ScreenW, t.ScreenY + t.ScreenH),
+                keep ? IM_COL32(60, 240, 110, 245) : IM_COL32(255, 110, 90, 245), keep ? "KEEP" : "RFG");
     }
 
     bool MatchesTake(const TabletInfo& t, int kinds, bool onlyHits) const {
@@ -1018,6 +1046,7 @@ private:
 
     void ScanVisible(const PluginSDK::Context* ctx) {
         m_tablets.clear();
+        m_bagMarks.clear();
         m_currencies.clear();
         m_stashTablets = 0;
         m_bagFreeCells = 0;
@@ -1125,7 +1154,14 @@ private:
                     }
                 }
 
-                if (isStash && m_judge) t.Reforge = m_judge(it, mods);
+                if (m_judge) {
+                    const Verdict verdict = m_judge(it, mods);
+                    if (isStash) t.Reforge = verdict;
+                    else if (verdict.Fits || verdict.What == Fate::Keep || verdict.Matched > 0) {
+                        m_bagMarks.push_back({ sx, sy, sw, sh, verdict.Fits || verdict.What == Fate::Keep,
+                                               verdict.Matched, verdict.Of });
+                    }
+                }
 
                 t.NextAction = DecideNextAction(t, pr);
                 const int toCraft = t.NextAction.empty() ? 0 : 1;
@@ -1190,6 +1226,7 @@ private:
     char                                  m_searchBuf[64] = "";
     std::string                           m_status = "Idle";
     std::vector<TabletInfo>               m_tablets;
+    std::vector<BagMark>                  m_bagMarks;
     std::vector<WaystoneCrafter::CurrencySlot> m_currencies;
 };
 

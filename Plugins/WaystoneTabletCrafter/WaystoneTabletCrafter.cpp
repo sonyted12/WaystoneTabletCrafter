@@ -196,7 +196,8 @@ public:
         // plugin runs beside it.
         BindImGui();
         m_reforger.Tick(ctx());
-        m_reforger.DrawStatus(ctx());
+        const auto bag = m_tablet.GetBarInfo();
+        m_reforger.DrawStatus(ctx(), bag.BagKeep, bag.BagPartly);
         if (m_reforger.Busy()) {
             m_pending = Start::None;
             m_bar.Hide();
