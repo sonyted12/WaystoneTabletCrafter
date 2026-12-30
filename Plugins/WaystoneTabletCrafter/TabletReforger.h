@@ -81,6 +81,8 @@ struct Config {
     std::string OrbTabSeen;      // where the most Regal and Exalted Orbs were last seen
     int  OrbsSeen    = 0;
     int  StopAfter   = 10;       // good tablets
+    std::string ResultsTab;      // the stash tab for the results; empty: none
+    std::vector<std::string> TabNames;   // of the stash when it was last open, for the lists
 
     uint8_t RarityMask() const { return static_cast<uint8_t>((Magic ? 2 : 0) | (Rare ? 4 : 0)); }
     bool HasProfile(int type) const {
@@ -98,7 +100,8 @@ inline nlohmann::json ToJson(const Config& cfg) {
                          { "CraftMinMatched", cfg.Orbs.MinMatched },
                          { "StashOrbs", cfg.StashOrbs },     { "OrbTab", cfg.OrbTab },
                          { "OrbTabSeen", cfg.OrbTabSeen },   { "OrbsSeen", cfg.OrbsSeen },
-                         { "LeaveOrbs", cfg.LeaveOrbs },     { "StopAfter", cfg.StopAfter } };
+                         { "LeaveOrbs", cfg.LeaveOrbs },     { "StopAfter", cfg.StopAfter },
+                         { "ResultsTab", cfg.ResultsTab },   { "TabNames", cfg.TabNames } };
     root["Profiles"] = nlohmann::json::object();
     for (int i = 0; i < kTabletProfileCount; ++i) {
         auto list = nlohmann::json::array();
@@ -147,6 +150,10 @@ inline bool FromJson(const std::string& text, Config& out) {
     cfg.OrbsSeen        = readInt(root, "OrbsSeen", 0, 1000000, 0);
     cfg.LeaveOrbs       = readInt(root, "LeaveOrbs", 0, kMaxLeaveOrbs, cfg.LeaveOrbs);
     cfg.StopAfter       = readInt(root, "StopAfter", 1, kMaxStopAfter, cfg.StopAfter);
+    cfg.ResultsTab      = readText(root, "ResultsTab");
+    if (const auto names = root.find("TabNames"); names != root.end() && names->is_array()) {
+        for (const auto& n : *names) if (n.is_string()) cfg.TabNames.push_back(n.get<std::string>());
+    }
     const auto profiles = root.find("Profiles");
     if (profiles != root.end() && profiles->is_object()) {
         for (int i = 0; i < kTabletProfileCount; ++i) {
@@ -455,6 +462,16 @@ public:
 private:
     TabletReforge::LoopOptions Loop() {
         TabletReforge::LoopOptions loop;
+        loop.resultsTab = m_cfg.ResultsTab;
+        loop.put        = [](HWND game, float x, float y) {
+            // Shift keeps the game from sending the tablet to the tab with an affinity for tablets.
+            return Humanizer::SendHumanClick(game, x, y, false, true, true);
+        };
+        loop.putting    = [] {
+            Humanizer::Tick();
+            return Humanizer::IsBusy();
+        };
+        loop.cancel     = [] { Humanizer::Cancel(); };
         if (!m_cfg.Loop) return loop;
         m_crafter.NewRun(m_cfg.Orbs, m_cfg.LeaveOrbs, m_cfg.StashOrbs, [this](const auto& item, const auto& mods, const OrbRules& rules) {
             return NextOrbFor(item, mods, rules);
@@ -470,7 +487,6 @@ private:
         loop.begin     = [this](const std::vector<TabletReforge::BagCell>& cells) { m_crafter.Begin(cells); };
         loop.tick      = [this](const PluginSDK::Context* ctx, HWND game) { return m_crafter.Tick(ctx, game); };
         loop.doing     = [this] { return m_crafter.Doing(); };
-        loop.cancel    = [this] { m_crafter.Cancel(); };
         return loop;
     }
 
@@ -498,6 +514,14 @@ private:
         m_nextOrbLook = now + std::chrono::seconds(1);
         const auto tabs = ctx->Game.EnumerateStashTabs(PluginSDK::StashDomain::Own);
         const auto open = std::find_if(tabs.Tabs.begin(), tabs.Tabs.end(), [](const auto& t) { return t.IsActive == 1; });
+        if (tabs.IsOpen() && !tabs.Tabs.empty()) {
+            m_cfg.TabNames.clear();
+            for (const auto& t : tabs.Tabs) {
+                if (!t.Name.empty() && std::find(m_cfg.TabNames.begin(), m_cfg.TabNames.end(), t.Name) == m_cfg.TabNames.end()) {
+                    m_cfg.TabNames.push_back(t.Name);
+                }
+            }
+        }
         std::string name = tabs.IsOpen() && open != tabs.Tabs.end() ? open->Name : std::string();
         // The first look at a tab can still show the items of the one before.
         const bool settled = !name.empty() && name == m_lastTab;
@@ -625,6 +649,25 @@ private:
         return true;
     }
 
+    // A list of the stash's tabs. `none` is the first entry and stands for an empty value.
+    void TabCombo(const char* id, const char* none, std::string& value) const {
+        if (!ImGui::BeginCombo(id, value.empty() ? none : value.c_str())) return;
+        if (ImGui::Selectable(none, value.empty())) value.clear();
+        const auto& names = m_cfg.TabNames;
+        if (names.empty()) {
+            ImGui::TextColored(CardUi::kMutedText, "Open your stash once to see its tabs here.");
+        }
+        if (!value.empty() && std::find(names.begin(), names.end(), value) == names.end()) {
+            ImGui::Selectable((value + " (not in your stash)").c_str(), true);
+        }
+        for (size_t i = 0; i < names.size(); ++i) {
+            ImGui::PushID(static_cast<int>(i));
+            if (ImGui::Selectable((names[i] + "###tab").c_str(), names[i] == value)) value = names[i];
+            ImGui::PopID();
+        }
+        ImGui::EndCombo();
+    }
+
     void DrawCycleCard(int& type, int startKey, bool& start) {
         if (CardUi::BeginCard("##ReforgeCycle", "Reforge Cycle",
                 "Takes the tablets that fit no profile out of your stash, reforges them three at a time at the "
@@ -661,14 +704,19 @@ private:
             CardUi::RowLabel("Bench speed", 145.f, 220.f);
             ImGui::SliderInt("##rfSpeed", &m_cfg.Speed, 0, 50, "%d", ImGuiSliderFlags_AlwaysClamp);
             CardUi::HelpMarker("0 is the slowest, 50 the fastest. Lower it if the game misses a tablet.");
-            CardUi::RowLabel("Stash tab name", 145.f, 220.f);
-            InputText("##rfTab", "Automatic", m_cfg.StashTab, 100);
-            CardUi::HelpMarker("The Fragment stash tab that has the Tablets page. Leave it empty to find it by its name.");
+            CardUi::RowLabel("Take tablets from", 145.f, 220.f);
+            TabCombo("##rfTab", "Automatic", m_cfg.StashTab);
+            CardUi::HelpMarker("The Fragment stash tab that has the Tablets page. Automatic finds it by its name.");
+            CardUi::RowLabel("Put results in", 145.f, 220.f);
+            TabCombo("##rfResults", "No special tab", m_cfg.ResultsTab);
+            CardUi::HelpMarker("The stash tab for the new tablets after each round. With \"Craft After The Reforge\" only the "
+                               "good ones go there and the others are reforged again. Without it, all new tablets go there. "
+                               "Tabs inside a folder are not listed.");
             ImGui::EndDisabled();
             Wrapped(CardUi::kMutedText,
                 "Stand in your hideout with your stash and the Forgemaster's Bench in view. Tablets in your "
-                "inventory stay there and are not reforged. Good results stay in the inventory too, the others go "
-                "back to the stash.");
+                "inventory stay there and are not reforged. Without a tab for the results, good ones stay in the "
+                "inventory too and the others go back to the stash.");
             Wrapped(CardUi::kAccentAmber, "Reforging cannot be undone. Check the list below before the first run.");
             if (!m_fileNote.empty()) Wrapped(CardUi::kAccentAmber, m_fileNote.c_str());
         }
@@ -697,7 +745,7 @@ private:
     void DrawLoopCard(const PluginSDK::Context* ctx) {
         if (CardUi::BeginCard("##ReforgeLoop", "Craft After The Reforge",
                 "Doryani identifies the new tablets, your orbs try to finish the ones that can still "
-                "fit a profile, the good ones stay in your inventory, and the others are reforged again.")) {
+                "fit a profile, the good ones stay in your inventory or go into the tab chosen above, and the others are reforged again.")) {
             ImGui::Checkbox("Craft and reforge again until the stash is empty", &m_cfg.Loop);
             ImGui::BeginDisabled(!m_cfg.Loop);
             const auto bag = ctx->Inventory.Get(1);
@@ -714,8 +762,8 @@ private:
                 ImGui::SameLine();
                 ImGui::SetNextItemWidth(220.f);
                 const std::string hint = m_cfg.OrbTabSeen.empty() ? "Automatic" : "Automatic: " + m_cfg.OrbTabSeen;
-                InputText("##orbTab", hint.c_str(), m_cfg.OrbTab, 100);
-                CardUi::HelpMarker("The stash tab with your Regal and Exalted Orbs. Leave it empty and open that tab once: "
+                TabCombo("##orbTab", hint.c_str(), m_cfg.OrbTab);
+                CardUi::HelpMarker("The stash tab with your Regal and Exalted Orbs. With Automatic, open that tab once: "
                                    "the plugin remembers it.");
             }
             ImGui::AlignTextToFramePadding();

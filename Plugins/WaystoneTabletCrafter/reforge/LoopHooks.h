@@ -36,6 +36,11 @@ struct CraftStep {
 struct LoopOptions {
     bool on        = false;
     int  stopAfter = 10;   // good tablets
+    // Also without the loop: the stash tab for the results (in a loop the good ones), empty: none. `put`
+    // Ctrl+Shift-clicks a place in the game window, which moves the item into the shown tab.
+    std::string resultsTab;
+    std::function<bool(HWND window, float x, float y)> put;
+    std::function<bool()> putting;   // carries a click of `put` on; true while it is under way
     bool stashOrbs = false;   // the orbs come from the stash tab that orbTab names, not from the inventory
     std::function<std::string(const PluginSDK::StashTabList&)>       orbTab;   // empty: none known
     std::function<bool(const PluginSDK::Context*, const std::vector<BagCell>&)> wants;   // a tablet needs an orb
@@ -43,7 +48,7 @@ struct LoopOptions {
     std::function<void(const std::vector<BagCell>&)>                 begin;
     std::function<CraftStep(const PluginSDK::Context*, HWND window)> tick;
     std::function<std::string()>                                     doing;    // for the status line
-    std::function<void()>                                            cancel;   // lets go of the mouse and Shift
+    std::function<void()>                                            cancel;   // lets go of the mouse, Shift and Ctrl
 };
 
 struct LoopTotals {

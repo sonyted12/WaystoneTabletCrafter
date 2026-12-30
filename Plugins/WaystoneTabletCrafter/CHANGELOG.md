@@ -4,8 +4,10 @@
 
 - Tablet Reforger, new and off by default: Craft After The Reforge. After each round Doryani identifies the new tablets, and Regal and Exalted Orbs (Orbs of Augmentation too, if you want) go on the ones that can still fit a keep profile. The good ones stay in your inventory, the others are reforged again, and the cycle takes more tablets from the stash until no set is left.
 - An orb is used only when the missing mods still have a free prefix or suffix. You choose how many of a profile's mods a tablet needs first, how many orbs to leave, and after how many good tablets it stops.
-- The orbs come from your stash: the cycle opens the tab that holds them for the crafting, then goes back to the tablets. Open that tab once and the plugin remembers it, or type its name. You can also use orbs from your inventory.
+- The orbs come from your stash: the cycle opens the tab that holds them for the crafting, then goes back to the tablets. Open that tab once and the plugin remembers it, or choose it from the list. You can also use orbs from your inventory.
 - Doryani has to be in view and the game in English. He identifies everything in your inventory.
+- Put results in: choose a stash tab for the new tablets. They go there after each round, so your inventory stays free. With Craft After The Reforge only the good ones go there.
+- The stash tabs are chosen from a list of your own tabs. Open the stash once to fill it.
 - Tablet Reforger: the tablets in your inventory stay there and are never reforged. Before, the cycle put them into the stash first.
 - Reforged tablets that fit one of your keep profiles stay in the inventory. The others go back to the stash.
 - With Reforge chosen on the stash bar, inventory tablets with mods from your profiles are marked: a green KEEP when a profile fits, a yellow 1/2 when only some of its mods are there. The stash bar and the message after the cycle count them.
