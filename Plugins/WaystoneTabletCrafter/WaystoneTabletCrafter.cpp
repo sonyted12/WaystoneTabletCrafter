@@ -468,6 +468,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "WaystoneTabletCrafter",
     "Waystone & Tablet Crafter",
-    "1.2.9",
+    "1.3.0",
     "satriop271",
     "Crafts waystones and precursor tablets, reforges the tablets you do not keep, picks maps from the stash and sorts waystones into tabs.")
