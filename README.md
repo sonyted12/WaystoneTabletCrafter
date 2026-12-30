@@ -22,7 +22,7 @@ A POE2Fixer plugin (Plugin SDK v6) that crafts waystones and precursor tablets w
 - Saved keep profiles for each tablet type: the mods to keep, how many must match, must-have mods and minimum rolls.
 - One press takes the tablets that fit no profile out of the stash, reforges them in threes at the Forgemaster's Bench and puts the results back. Stand in your hideout with both in view.
 - Tablets in your inventory stay there and are never reforged. Good results stay in the inventory as well, marked KEEP. A yellow 1/2 marks a tablet with some of your mods.
-- Optional loop: Doryani identifies the results, Regal and Exalted Orbs from your inventory try to finish the ones that can still fit a profile, and the rest is reforged again until the stash has no sets left. Doryani has to be in view, and the game in English.
+- Optional loop: Doryani identifies the results, Regal and Exalted Orbs from a stash tab or your inventory try to finish the ones that can still fit a profile, and the rest is reforged again until the stash has no sets left. Doryani has to be in view, and the game in English.
 - Corrupted, sanctified, unidentified and unique tablets are left alone, and so are tablet types without a profile.
 - Reforging cannot be undone. The settings tab lists what would happen to each tablet in the open stash tab.
 

@@ -36,6 +36,9 @@ struct CraftStep {
 struct LoopOptions {
     bool on        = false;
     int  stopAfter = 10;   // good tablets
+    bool stashOrbs = false;   // the orbs come from the stash tab that orbTab names, not from the inventory
+    std::function<std::string(const PluginSDK::StashTabList&)>       orbTab;   // empty: none known
+    std::function<bool(const PluginSDK::Context*, const std::vector<BagCell>&)> wants;   // a tablet needs an orb
     std::function<std::string(const PluginSDK::Inventory& bag)>      check;    // why it cannot start, else empty
     std::function<void(const std::vector<BagCell>&)>                 begin;
     std::function<CraftStep(const PluginSDK::Context*, HWND window)> tick;

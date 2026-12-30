@@ -76,6 +76,10 @@ struct Config {
     bool Loop        = false;    // identify and craft the results, reforge the others again
     OrbRules Orbs;
     int  LeaveOrbs   = 0;        // of each orb
+    bool StashOrbs   = true;     // orbs from the stash, not from the inventory
+    std::string OrbTab;          // the stash tab with the orbs; empty: OrbTabSeen, else one named like Currency
+    std::string OrbTabSeen;      // where the most Regal and Exalted Orbs were last seen
+    int  OrbsSeen    = 0;
     int  StopAfter   = 10;       // good tablets
 
     uint8_t RarityMask() const { return static_cast<uint8_t>((Magic ? 2 : 0) | (Rare ? 4 : 0)); }
@@ -92,6 +96,8 @@ inline nlohmann::json ToJson(const Config& cfg) {
                          { "Loop", cfg.Loop },               { "Augment", cfg.Orbs.Augment },
                          { "Regal", cfg.Orbs.Regal },        { "Exalt", cfg.Orbs.Exalt },
                          { "CraftMinMatched", cfg.Orbs.MinMatched },
+                         { "StashOrbs", cfg.StashOrbs },     { "OrbTab", cfg.OrbTab },
+                         { "OrbTabSeen", cfg.OrbTabSeen },   { "OrbsSeen", cfg.OrbsSeen },
                          { "LeaveOrbs", cfg.LeaveOrbs },     { "StopAfter", cfg.StopAfter } };
     root["Profiles"] = nlohmann::json::object();
     for (int i = 0; i < kTabletProfileCount; ++i) {
@@ -135,6 +141,10 @@ inline bool FromJson(const std::string& text, Config& out) {
     cfg.Orbs.Regal      = readBool(root, "Regal", cfg.Orbs.Regal);
     cfg.Orbs.Exalt      = readBool(root, "Exalt", cfg.Orbs.Exalt);
     cfg.Orbs.MinMatched = readInt(root, "CraftMinMatched", 0, kMaxCraftMatched, cfg.Orbs.MinMatched);
+    cfg.StashOrbs       = readBool(root, "StashOrbs", cfg.StashOrbs);
+    cfg.OrbTab          = readText(root, "OrbTab");
+    cfg.OrbTabSeen      = readText(root, "OrbTabSeen");
+    cfg.OrbsSeen        = readInt(root, "OrbsSeen", 0, 1000000, 0);
     cfg.LeaveOrbs       = readInt(root, "LeaveOrbs", 0, kMaxLeaveOrbs, cfg.LeaveOrbs);
     cfg.StopAfter       = readInt(root, "StopAfter", 1, kMaxStopAfter, cfg.StopAfter);
     const auto profiles = root.find("Profiles");
@@ -346,6 +356,7 @@ public:
     // Every frame, also out of game: the cycle ends itself there.
     void Tick(const PluginSDK::Context* ctx) {
         const bool before = Busy();
+        if (!before) NoteOrbTab(ctx);
         m_cycle.Tick(ctx, m_dir);
         if (before) LogStatus();
         if (m_cycle.Busy()) {
@@ -445,17 +456,61 @@ private:
     TabletReforge::LoopOptions Loop() {
         TabletReforge::LoopOptions loop;
         if (!m_cfg.Loop) return loop;
-        m_crafter.NewRun(m_cfg.Orbs, m_cfg.LeaveOrbs, [this](const auto& item, const auto& mods, const OrbRules& rules) {
+        m_crafter.NewRun(m_cfg.Orbs, m_cfg.LeaveOrbs, m_cfg.StashOrbs, [this](const auto& item, const auto& mods, const OrbRules& rules) {
             return NextOrbFor(item, mods, rules);
         });
         loop.on        = true;
         loop.stopAfter = m_cfg.StopAfter;
+        loop.stashOrbs = m_cfg.StashOrbs;
+        loop.orbTab    = [this](const PluginSDK::StashTabList& tabs) { return OrbTabName(tabs); };
+        loop.wants     = [this](const PluginSDK::Context* ctx, const std::vector<TabletReforge::BagCell>& cells) {
+            return m_crafter.Wants(ctx, cells);
+        };
         loop.check     = [this](const PluginSDK::Inventory& bag) { return MissingOrb(bag); };
         loop.begin     = [this](const std::vector<TabletReforge::BagCell>& cells) { m_crafter.Begin(cells); };
         loop.tick      = [this](const PluginSDK::Context* ctx, HWND game) { return m_crafter.Tick(ctx, game); };
         loop.doing     = [this] { return m_crafter.Doing(); };
         loop.cancel    = [this] { m_crafter.Cancel(); };
         return loop;
+    }
+
+    // The stash tab the orbs are taken from, by the names the stash has now; empty when none is known.
+    std::string OrbTabName(const PluginSDK::StashTabList& tabs) const {
+        const auto same = [&](const std::string& name) -> std::string {
+            const auto wanted = TabletReforge::GameText::FoldCase(TabletReforge::GameText::TrimSpaces(name));
+            for (const auto& t : tabs.Tabs) {
+                if (!wanted.empty() && TabletReforge::GameText::FoldCase(TabletReforge::GameText::TrimSpaces(t.Name)) == wanted) return t.Name;
+            }
+            return {};
+        };
+        if (!TabletReforge::GameText::TrimSpaces(m_cfg.OrbTab).empty()) return same(m_cfg.OrbTab);
+        if (auto seen = same(m_cfg.OrbTabSeen); !seen.empty()) return seen;
+        for (const auto& t : tabs.Tabs) {
+            if (TabletReforge::GameText::FoldCase(t.Name).find("currency") != std::string::npos) return t.Name;
+        }
+        return {};
+    }
+
+    // Remembers the tab with the most Regal and Exalted Orbs while the player looks through the stash.
+    void NoteOrbTab(const PluginSDK::Context* ctx) {
+        const auto now = Clock::now();
+        if (now < m_nextOrbLook || !ctx->Game.IsInGame()) return;
+        m_nextOrbLook = now + std::chrono::seconds(1);
+        const auto tabs = ctx->Game.EnumerateStashTabs(PluginSDK::StashDomain::Own);
+        const auto open = std::find_if(tabs.Tabs.begin(), tabs.Tabs.end(), [](const auto& t) { return t.IsActive == 1; });
+        std::string name = tabs.IsOpen() && open != tabs.Tabs.end() ? open->Name : std::string();
+        // The first look at a tab can still show the items of the one before.
+        const bool settled = !name.empty() && name == m_lastTab;
+        m_lastTab = name;
+        if (!settled) return;
+        const int orbs = LoopCrafter::InOpenTab(ctx, Orb::Regal) + LoopCrafter::InOpenTab(ctx, Orb::Exalt);
+        const bool known = std::any_of(tabs.Tabs.begin(), tabs.Tabs.end(), [&](const auto& t) { return t.Name == m_cfg.OrbTabSeen; });
+        if (name == m_cfg.OrbTabSeen) {
+            m_cfg.OrbsSeen = orbs;
+        } else if (orbs > 0 && (!known || orbs > m_cfg.OrbsSeen)) {
+            m_cfg.OrbTabSeen = name;
+            m_cfg.OrbsSeen   = orbs;
+        }
     }
 
     template <class Fn>
@@ -471,6 +526,7 @@ private:
             return "switch on at least one orb under \"Craft After The Reforge\"";
         }
         std::string text;
+        if (m_cfg.StashOrbs) return text;   // they are counted when their tab is open
         ForEachOrb(m_cfg.Orbs, [&](Orb orb) {
             const int n = LoopCrafter::InBag(bag, orb);
             if (n > m_cfg.LeaveOrbs || !text.empty()) return;
@@ -640,23 +696,40 @@ private:
 
     void DrawLoopCard(const PluginSDK::Context* ctx) {
         if (CardUi::BeginCard("##ReforgeLoop", "Craft After The Reforge",
-                "Doryani identifies the new tablets, orbs from your inventory try to finish the ones that can still "
+                "Doryani identifies the new tablets, your orbs try to finish the ones that can still "
                 "fit a profile, the good ones stay in your inventory, and the others are reforged again.")) {
             ImGui::Checkbox("Craft and reforge again until the stash is empty", &m_cfg.Loop);
             ImGui::BeginDisabled(!m_cfg.Loop);
             const auto bag = ctx->Inventory.Get(1);
             ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("Orbs from");
+            ImGui::SameLine();
+            if (CardUi::Chip("Stash##orbs", m_cfg.StashOrbs)) m_cfg.StashOrbs = true;
+            ImGui::SameLine();
+            if (CardUi::Chip("Inventory##orbs", !m_cfg.StashOrbs)) m_cfg.StashOrbs = false;
+            if (m_cfg.StashOrbs) {
+                ImGui::SameLine();
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted("Tab");
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(220.f);
+                const std::string hint = m_cfg.OrbTabSeen.empty() ? "Automatic" : "Automatic: " + m_cfg.OrbTabSeen;
+                InputText("##orbTab", hint.c_str(), m_cfg.OrbTab, 100);
+                CardUi::HelpMarker("The stash tab with your Regal and Exalted Orbs. Leave it empty and open that tab once: "
+                                   "the plugin remembers it.");
+            }
+            ImGui::AlignTextToFramePadding();
             ImGui::TextUnformatted("Use");
             const auto chip = [&](Orb orb, bool& on) {
-                const std::string label = std::string(ShortName(orb)) + " " + std::to_string(LoopCrafter::InBag(bag, orb)) +
-                                          "###orb" + std::to_string(static_cast<int>(orb));
+                const std::string count = m_cfg.StashOrbs ? "" : " " + std::to_string(LoopCrafter::InBag(bag, orb));
+                const std::string label = std::string(ShortName(orb)) + count + "###orb" + std::to_string(static_cast<int>(orb));
                 ImGui::SameLine();
                 if (CardUi::Chip(label.c_str(), on)) on = !on;
             };
             chip(Orb::Augment, m_cfg.Orbs.Augment);
             chip(Orb::Regal, m_cfg.Orbs.Regal);
             chip(Orb::Exalt, m_cfg.Orbs.Exalt);
-            CardUi::HelpMarker("The numbers are the orbs in your inventory. Regal and Exalted Orbs work on tablets only with "
+            CardUi::HelpMarker("Regal and Exalted Orbs work on tablets only with "
                                "the tablet passives of the Atlas tree. An orb that does nothing is left out.");
             Stepper("Craft only with at least", "min", m_cfg.Orbs.MinMatched, 0, kMaxCraftMatched, "of a profile's mods");
             Stepper("Leave at least", "leave", m_cfg.LeaveOrbs, 0, kMaxLeaveOrbs, "of each orb");
@@ -961,6 +1034,8 @@ private:
     char                                            m_search[64] = "";
     LoopCrafter                                     m_crafter;
     TabletReforge::TabletReforgeController          m_cycle;
+    Clock::time_point                               m_nextOrbLook{};
+    std::string                                     m_lastTab;           // the open stash tab at the last look
     bool                                            m_looping = false;   // the last run crafted its results
     PluginSDK::EventsService::Token                 m_frames;     // while a cycle runs
     TabletReforgeGuards::DrawingWatch               m_drawing;

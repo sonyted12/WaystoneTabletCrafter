@@ -66,7 +66,7 @@ class TabletReforgeController {
         ReadPage, WaitPull, CheckTabletTooltip, WaitTabletClipboard, Deposit, WaitDeposit, Finished,
         CloseStashForBench, WaitStashClosed, FindBench, WaitBenchOpen, ForgePass,
         CloseBenchForStash, WaitBenchClosed, FindStash, WaitStashOpen,
-        FindIdentifier, WaitIdentifierMenu, WaitIdentified, CloseIdentifier, Craft };
+        FindIdentifier, WaitIdentifierMenu, WaitIdentified, CloseIdentifier, CraftTab, Craft };
     Phase phase_ = Phase::Idle;
     uint64_t identityCacheArea_ = ~0ull, identityCacheStamp_ = 0;
     std::map<uintptr_t, ReforgeItem> identityCache_;
@@ -232,6 +232,10 @@ class TabletReforgeController {
     LoopTotals totals_;
     bool loopCraftDue_ = false;
     std::vector<BagCell> loopResults_, loopInputs_, loopHeld_;
+    std::string loopOrbTab_;               // the stash tab with the orbs; empty: they are in the inventory
+    TabletReforgeGuards::AttemptBudget orbTabClicks_;
+    bool craftInOrbTab_ = false;           // the tablets are being crafted with that tab open
+    bool orbTabClicked_ = false;           // the tab itself, not the toggle of the tab list
     std::optional<Msg::Line> loopEnd_;     // why the loop ends; the leftovers go back to the stash first
     TabletReforgeGuards::AttemptBudget identifierClicks_, identifyClicks_;
     bool menuTextsLogged_ = false;
@@ -2506,7 +2510,57 @@ class TabletReforgeController {
         stashFromExhaustion_ = true;
         stashDepositIneligibleOnly_ = false;
     }
+    const PluginSDK::StashTab* OrbTabIn(const PluginSDK::StashTabList& tabs) const {
+        const auto it = std::find_if(tabs.Tabs.begin(), tabs.Tabs.end(), [&](const auto& t) { return t.Name == loopOrbTab_; });
+        return it == tabs.Tabs.end() ? nullptr : &*it;
+    }
+    // The orbs are in the stash: shows their tab, then the crafting starts.
+    void TickCraftTab(const PluginSDK::Context* c, const PluginSDK::InventorySnapshot& snapshot, Clock::time_point now) {
+        const auto tabs = c->Game.EnumerateStashTabs(PluginSDK::StashDomain::Own);
+        const auto* tab = tabs.IsOpen() ? OrbTabIn(tabs) : nullptr;
+        status_ = Msg::TrF("status_loop_orb_tab", { { "tab", loopOrbTab_ } });
+        if (!tab) { RequestScan(c, 1); return; }
+        // A host that cannot tell the shown tab: the delivered click counts.
+        if (tab->IsActive != 1 && !(tab->IsActive < 0 && orbTabClicked_)) {
+            pageBindScans_.Reset();
+            if (now - stashActionAt_ < std::chrono::milliseconds(kSubtabClickSettleMs)) return;
+            if (orbTabClicks_.Exhausted()) {
+                Stop(Msg::TrF("stop_loop_orb_tab", { { "tab", loopOrbTab_ }, { "count", std::to_string(TabletReforgeGuards::kMaxClickAttempts) } }));
+                return;
+            }
+            const auto& target = tab->OnScreen ? *tab : tabs.Toggle;
+            if (!target.OnScreen) return;
+            worldClickTab_ = tab->OnScreen ? StashTabClick{false, tab->Index, tab->Name} : StashTabClick{true, -1, std::string()};
+            if (ClickWorldPoint(c, POINT{static_cast<LONG>(target.CenterX()), static_cast<LONG>(target.CenterY())},
+                                WorldTarget::StashTab)) {
+                orbTabClicks_.Count();
+                orbTabClicked_ = tab->OnScreen;
+                stashActionAt_ = now;
+            }
+            return;
+        }
+        // Its items are read by a scan begun after the tab was shown.
+        if (now - stashActionAt_ < std::chrono::milliseconds(kPageSettleMs)) return;
+        if (!pageBindScans_.Marked()) pageBindScans_.Mark(snapshot.ScanStamp);
+        pageBindScans_.Observe(snapshot.ScanStamp);
+        RequestScan(c, kFullScanId);
+        if (!pageBindScans_.Ready() || !PlayerInventoryGridReady(snapshot.Value) ||
+            !LoopResultsIdentified(c, snapshot).value_or(false)) return;
+        pageBindScans_.Reset();
+        BeginCraft(c, snapshot, now);
+    }
+    void BeginCraft(const PluginSDK::Context* c, const PluginSDK::InventorySnapshot& snapshot, Clock::time_point now) {
+        RestoreLoopCells(c, snapshot);
+        loop_.begin(loopResults_);
+        stashStage_ = StashStage::Craft; stashActionAt_ = now;
+    }
     void TickCraft(const PluginSDK::Context* c, const PluginSDK::InventorySnapshot& snapshot, Clock::time_point now) {
+        const bool inOrbTab = craftInOrbTab_;
+        if (inOrbTab) {
+            const auto tabs = c->Game.EnumerateStashTabs(PluginSDK::StashDomain::Own);
+            const auto* tab = tabs.IsOpen() ? OrbTabIn(tabs) : nullptr;
+            if (!tab || tab->IsActive == 0) { Stop(Msg::TrF("stop_loop_tab_left", { { "tab", loopOrbTab_ } })); return; }
+        }
         const auto step = loop_.tick(c, window_);
         const std::string doing = loop_.doing ? loop_.doing() : std::string();
         if (!doing.empty()) status_ = Msg::TrF("status_loop_craft", { { "what", doing } });
@@ -2544,6 +2598,13 @@ class TabletReforgeController {
         ResetCursorProof(); proveCursorBeforeClick_ = true;
         stashDepositInit_ = false; stashDepositItem_.reset();
         stashStage_ = StashStage::Deposit; stashActionAt_ = now;
+        if (inOrbTab) {
+            // Back to the Tablets tab, as after the bench.
+            craftInOrbTab_ = false;
+            UnbindStashPage(); stashTargets_.reset(); tabSelection_.Reset(); stashClicks_.Reset();
+            stashResumeForDeposit_ = true; stashInputMode_ = false;
+            stashStage_ = StashStage::WaitStashOpen;
+        }
         status_ = Msg::TrF("status_loop_sorted");
     }
     // Between two rounds only what no bench pass can use goes back to the stash.
@@ -2614,7 +2675,10 @@ class TabletReforgeController {
         }
         if (loop_.on) {
             const std::string why = loop_.check(snapshot.Value);
+            loopOrbTab_ = loop_.stashOrbs ? loop_.orbTab(c->Game.EnumerateStashTabs(PluginSDK::StashDomain::Own)) : std::string();
             if (!why.empty()) { Stop(Msg::TrF("stop_loop_start", { { "why", why } })); return; }
+            if (loop_.stashOrbs && loopOrbTab_.empty()) { Stop(Msg::TrF("stop_loop_no_orb_tab")); return; }
+            if (!loopOrbTab_.empty()) CraftLog::Line("loop: orbs from the tab \"%s\"", loopOrbTab_.c_str());
         }
         stashInputMode_ = true; stashUiCategory_ = stashUiPage_ = -1;
         stashStartChecked_ = true;
@@ -2770,6 +2834,7 @@ class TabletReforgeController {
             case StashStage::Deposit: case StashStage::WaitDeposit: return Msg::Key("timeout_deposit");
             case StashStage::FindIdentifier: case StashStage::WaitIdentifierMenu: return Msg::Key("timeout_loop_doryani");
             case StashStage::WaitIdentified: case StashStage::CloseIdentifier: return Msg::Key("timeout_loop_identify");
+            case StashStage::CraftTab: return Msg::Key("timeout_loop_tab");
             case StashStage::Craft: return Msg::Key("timeout_loop_craft");
             default: return Msg::Key("timeout_no_progress");
         }
@@ -2860,7 +2925,7 @@ class TabletReforgeController {
             stashStage_ == StashStage::WaitDeposit || stashStage_ == StashStage::Craft;
         if (Clock::now() >= nextStashScan_) {
             // AwaitPage asks for full scans, which read the bag as well.
-            if (stashStage_ != StashStage::AwaitPage) RequestScan(c, 1);
+            if (stashStage_ != StashStage::AwaitPage && stashStage_ != StashStage::CraftTab) RequestScan(c, 1);
             if (stashInventoryId_ > 0 && TabletStashPanelOpen(c)) RequestScan(c, stashInventoryId_);
             nextStashScan_ = Clock::now() + std::chrono::milliseconds(125);
         }
@@ -3006,6 +3071,12 @@ class TabletReforgeController {
             }
             // The stash is open: the stash-object scan is not needed until it closes again.
             ReleaseScanFlags();
+            if (loopCraftDue_ && !loopOrbTab_.empty() && loop_.wants(c, loopResults_)) {
+                orbTabClicks_.Reset(); orbTabClicked_ = false; craftInOrbTab_ = true;
+                pageBindScans_.Reset();
+                stashStage_ = StashStage::CraftTab; stashActionAt_ = {};
+                return;
+            }
             const auto* tabletTab = SelectedTabletTab(tabs);
             if (!tabletTab) { NoTabletTab(); return; }
             if (!TabletTabReady(c, tabs, *tabletTab, directory, now, false)) return;
@@ -3109,6 +3180,7 @@ class TabletReforgeController {
         if (!snapshot.Supported || !snapshot.Ready || snapshot.AreaChangeCounter != area_) {
             RequestScan(c, 1); return;
         }
+        if (stashStage_ == StashStage::CraftTab) { TickCraftTab(c, snapshot, now); return; }
         if (stashStage_ == StashStage::Craft) { TickCraft(c, snapshot, now); return; }
         const auto& bag = Bag(c, snapshot.Value, snapshot.AreaChangeCounter, snapshot.ScanStamp);
 
@@ -3664,9 +3736,7 @@ class TabletReforgeController {
                 RequestScan(c, 1); return;
             }
             if (!LoopResultsIdentified(c, snapshot).value_or(false)) { RequestScan(c, 1); return; }
-            RestoreLoopCells(c, snapshot);
-            loop_.begin(loopResults_);
-            stashStage_ = StashStage::Craft; stashActionAt_ = now;
+            BeginCraft(c, snapshot, now);
             return;
         }
         if (stashStage_ == StashStage::Deposit || stashStage_ == StashStage::WaitDeposit) {
@@ -3904,7 +3974,7 @@ public:
         }
         if (loop.on && !IdentifierInArea(c)) { status_ = Msg::TrF("status_loop_no_doryani"); return; }
         loop_ = std::move(loop); totals_ = {};
-        loopCraftDue_ = false; loopEnd_.reset();
+        loopCraftDue_ = false; loopEnd_.reset(); loopOrbTab_.clear(); craftInOrbTab_ = false;
         loopResults_.clear(); loopInputs_.clear(); loopHeld_.clear();
         stashCycle_ = true; stashStage_ = StashStage::PendingStart;
         stashStartChecked_ = false; stashActionAt_ = Clock::now();

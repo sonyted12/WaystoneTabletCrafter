@@ -13,6 +13,8 @@
 
 #include "reforge/LoopHooks.h"
 
+#include "WaystoneCrafter.h"
+
 #include <array>
 #include <chrono>
 #include <functional>
@@ -29,8 +31,9 @@ public:
     // The next orb for one tablet; the rules are without the orbs that turned out not to work.
     using Choose = std::function<Orb(const PluginSDK::InventoryItem&, const PluginSDK::ItemMods&, const OrbRules&)>;
 
-    void NewRun(const OrbRules& rules, int leaveAtLeast, Choose choose) {
+    void NewRun(const OrbRules& rules, int leaveAtLeast, bool fromStash, Choose choose) {
         m_rules  = rules;
+        m_stash  = fromStash;
         m_leave  = leaveAtLeast;
         m_choose = std::move(choose);
         m_used   = {};
@@ -45,8 +48,22 @@ public:
         m_stamp = 0;
         m_next  = {};
         m_scan  = {};
+        m_have  = {};
+        m_known = !m_stash;
+        m_begun = Clock::now();
         m_doing.clear();
         m_orbUse.Reset();
+    }
+
+    // At least one of the tablets needs an orb. True as well when one cannot be read right now.
+    bool Wants(const PluginSDK::Context* ctx, const std::vector<TabletReforge::BagCell>& cells) const {
+        const auto bag = ctx->Inventory.ReadSnapshot(kBag);
+        return !bag.Ready || std::any_of(cells.begin(), cells.end(), [&](const auto& cell) {
+            const auto it = At(bag.Value, cell);
+            if (it == bag.Value.Items.end()) return true;
+            const auto mods = ctx->Inventory.ReadItemMods(it->Address);
+            return !mods.Valid || m_choose(*it, mods, m_rules) != Orb::None;
+        });
     }
 
     Step Tick(const PluginSDK::Context* ctx, HWND game) {
@@ -66,6 +83,7 @@ public:
             case OrbUse::Result::Wait: return {};
             case OrbUse::Result::Applied:
                 ++m_used[static_cast<int>(m_orb)];
+                --m_have[static_cast<int>(m_orb)];
                 break;
             case OrbUse::Result::Retry: break;
             case OrbUse::Result::Failed:
@@ -92,6 +110,27 @@ public:
     int Used(Orb orb) const { return m_used[static_cast<int>(orb)]; }
     const std::string& Doing() const { return m_doing; }
 
+    // The stacks of an orb in the open stash tab.
+    template <class Fn>
+    static void ForEachStashStack(const PluginSDK::Context* ctx, Orb orb, Fn fn) {
+        for (const auto& inv : ctx->Inventory.GetAll()) {
+            if (!WaystoneCrafter::IsOpenStash(inv.InventoryId, ctx->Inventory.GetName(inv.InventoryId),
+                                              inv.TotalBoxesX, inv.TotalBoxesY)) continue;
+            for (const auto& it : inv.Items) {
+                float x = 0.f, y = 0.f, w = 0.f, h = 0.f;
+                if (it.IsCurrency && it.BaseTypeName == OrbName(orb) && WaystoneCrafter::ResolveItemRect(inv, it, x, y, w, h)) {
+                    fn((std::max)(1, it.StackCount), x + w * 0.5f, y + h * 0.5f);
+                }
+            }
+        }
+    }
+
+    static int InOpenTab(const PluginSDK::Context* ctx, Orb orb) {
+        int n = 0;
+        ForEachStashStack(ctx, orb, [&](int count, float, float) { n += count; });
+        return n;
+    }
+
     // How many of an orb lie in the inventory.
     static int InBag(const PluginSDK::Inventory& bag, Orb orb) {
         int n = 0;
@@ -104,6 +143,25 @@ public:
 private:
     enum class Phase { Pick, Target, Check };
     static constexpr int kBag = 1;
+    static constexpr int kTabReadMs = 3000;   // the open tab may need a moment until its items are read
+
+    static std::vector<PluginSDK::InventoryItem>::const_iterator At(const PluginSDK::Inventory& bag,
+                                                                    TabletReforge::BagCell cell) {
+        return std::find_if(bag.Items.begin(), bag.Items.end(), [&](const auto& i) {
+            return i.SlotX == cell.x && i.SlotY == cell.y;
+        });
+    }
+
+    // Counted once per visit to the tab, then by the orbs used.
+    bool ReadTab(const PluginSDK::Context* ctx, Clock::time_point now) {
+        if (m_known) return true;
+        int seen = 0;
+        for (const Orb orb : { Orb::Augment, Orb::Regal, Orb::Exalt }) {
+            seen += m_have[static_cast<int>(orb)] = InOpenTab(ctx, orb);
+        }
+        m_known = seen > 0 || now - m_begun > std::chrono::milliseconds(kTabReadMs);
+        return m_known;
+    }
 
     bool& Allow(Orb orb) {
         return orb == Orb::Augment ? m_rules.Augment : orb == Orb::Regal ? m_rules.Regal : m_rules.Exalt;
@@ -119,26 +177,36 @@ private:
         const auto& bag = snap.Value;
         for (; m_at < m_cells.size(); ++m_at) {
             const auto cell = m_cells[m_at];
-            const auto it = std::find_if(bag.Items.begin(), bag.Items.end(), [&](const auto& i) {
-                return i.SlotX == cell.x && i.SlotY == cell.y;
-            });
+            const auto it = At(bag, cell);
             if (it == bag.Items.end()) return { Step::What::Failed, "a new tablet left its place in the inventory" };
             const auto mods = ctx->Inventory.ReadItemMods(it->Address);
             if (!mods.Valid) return wait();
             const Orb orb = m_choose(*it, mods, m_rules);
             if (orb == Orb::None) continue;
 
-            if (InBag(bag, orb) <= m_leave) return { Step::What::OutOfOrbs, OrbName(orb) };
+            if (!ReadTab(ctx, now)) return wait();
+            const int have = m_stash ? m_have[static_cast<int>(orb)] : InBag(bag, orb);
+            if (have <= m_leave) return { Step::What::OutOfOrbs, OrbName(orb) };
             float x = 0.f, y = 0.f, w = 0.f, h = 0.f;
             if (!WaystoneCrafter::ResolveItemRect(bag, *it, x, y, w, h)) return wait();
             m_x = x + w * 0.5f;
             m_y = y + h * 0.5f;
-            const auto stack = std::find_if(bag.Items.begin(), bag.Items.end(), [&](const auto& i) {
-                return i.IsCurrency && i.BaseTypeName == OrbName(orb) &&
-                       WaystoneCrafter::ResolveItemRect(bag, i, x, y, w, h);
-            });
-            if (stack == bag.Items.end()) return wait();
-            if (!Humanizer::SendHumanClick(game, x + w * 0.5f, y + h * 0.5f, true)) {
+            float orbX = 0.f, orbY = 0.f;
+            bool found = false;
+            const auto take = [&](int, float cx, float cy) {
+                if (!found) { orbX = cx; orbY = cy; found = true; }
+            };
+            if (m_stash) {
+                ForEachStashStack(ctx, orb, take);
+            } else {
+                for (const auto& i : bag.Items) {
+                    if (i.IsCurrency && i.BaseTypeName == OrbName(orb) && WaystoneCrafter::ResolveItemRect(bag, i, x, y, w, h)) {
+                        take(1, x + w * 0.5f, y + h * 0.5f);
+                    }
+                }
+            }
+            if (!found) return wait();
+            if (!Humanizer::SendHumanClick(game, orbX, orbY, true)) {
                 return { Step::What::Failed, "the click failed" };
             }
             m_orb   = orb;
@@ -163,6 +231,10 @@ private:
     float                               m_x = 0.f, m_y = 0.f;
     uint64_t                            m_stamp = 0;     // the reading the last orb was chosen from
     std::array<int, kOrbCount>          m_used{};
+    bool                                m_stash = false;   // orbs from the open stash tab
+    bool                                m_known = false;   // m_have was read
+    std::array<int, kOrbCount>          m_have{};          // orbs in the open tab
+    Clock::time_point                   m_begun{};
     std::string                         m_doing;
     OrbUse                              m_orbUse;
     Clock::time_point                   m_next{}, m_scan{};
