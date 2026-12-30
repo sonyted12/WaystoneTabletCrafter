@@ -2355,6 +2355,20 @@ class TabletReforgeController {
         if (seen != loopResults_.size()) return std::nullopt;
         return all;
     }
+    // Why the results do not count as identified.
+    void LogLoopResults(const PluginSDK::Context* c) {
+        const auto snapshot = ReadBag(c);
+        CraftLog::Line("loop: %d results expected, bag %s, %d items", static_cast<int>(loopResults_.size()),
+                       snapshot.Ready ? "read" : "not ready", static_cast<int>(snapshot.Value.Items.size()));
+        for (const auto& cell : loopResults_) {
+            const auto item = std::find_if(snapshot.Value.Items.begin(), snapshot.Value.Items.end(),
+                [&](const auto& i) { return i.SlotX == cell.x && i.SlotY == cell.y; });
+            const bool there = item != snapshot.Value.Items.end();
+            const auto mods = there ? c->Inventory.ReadItemMods(item->Address) : PluginSDK::ItemMods{};
+            CraftLog::Line("loop: result %d,%d: %s", cell.x, cell.y, !there ? "nothing there"
+                : !mods.Valid ? "cannot be read" : mods.IsIdentified ? "identified" : "not identified");
+        }
+    }
     // Where the cycle goes once the bench is closed.
     StashStage AfterBench(const PluginSDK::Context* c) {
         if (!loop_.on || !loopCraftDue_ || LoopResultsIdentified(c, ReadBag(c)).value_or(false)) return StashStage::FindStash;
@@ -2466,7 +2480,7 @@ class TabletReforgeController {
             stashActionAt_ = now;
             if (LoopResultsIdentified(c, ReadBag(c)).value_or(false)) { stashStage_ = StashStage::CloseIdentifier; return; }
             if (const auto button = FindMenuEntry(c, kIdentifyEntry)) {
-                if (identifyClicks_.Exhausted(3)) { Stop(Msg::TrF("stop_loop_not_identified")); return; }
+                if (identifyClicks_.Exhausted(3)) { LogLoopResults(c); Stop(Msg::TrF("stop_loop_not_identified")); return; }
                 if (!ClickUiButton(c, *button)) return;
                 identifyClicks_.Count();
                 stashStage_ = StashStage::WaitIdentified;
@@ -2643,7 +2657,9 @@ class TabletReforgeController {
             case CraftStep::What::Working:  return;
             case CraftStep::What::Progress: stepClock_.Restart(now); return;
             case CraftStep::What::Failed:   Stop(Msg::TrF("stop_loop_craft", { { "why", step.text } })); return;
-            case CraftStep::What::OutOfOrbs: end = Msg::TrF("status_loop_end_orbs", { { "orb", step.text } }); break;
+            case CraftStep::What::OutOfOrbs:
+                end = Msg::TrF(step.none ? "status_loop_end_no_orbs" : "status_loop_end_orbs", { { "orb", step.text } });
+                break;
             case CraftStep::What::Done: break;
         }
         RestoreLoopCells(c, snapshot);
@@ -4283,26 +4299,21 @@ public:
         }
         if (phase_ == Phase::WaitResult) {
             if (SameBagContents(bag, expected_)) return;
-            auto additions = bag;
-            for (const auto& [address, identity] : expected_) {
-                (void)address;
-                const auto item = std::find_if(additions.begin(), additions.end(), [&](const auto& entry) {
-                    return SameTabletProperties(entry.second, identity);
-                });
-                if (item == additions.end()) { Stop(Msg::TrF("stop_unexpected_contents")); return; }
-                additions.erase(item);
+            const auto added = NewBagItem(bag, expected_);
+            if (!added) {
+                Stop(Msg::TrF(bag.size() > expected_.size() ? "stop_unexpected_result" : "stop_unexpected_contents"));
+                return;
             }
-            if (additions.size() != 1) { Stop(Msg::TrF("stop_unexpected_result")); return; }
             // The result is remembered by its mods so that it never becomes an input again this cycle. Its
             // mods are read again now, never taken from a kept reading (the game reuses a consumed input's
             // memory for the result), and the bag's own reading must agree with them.
             const auto resultEntry = std::find_if(inv.Items.begin(), inv.Items.end(), [&](const auto& i) {
-                return i.Address == additions.begin()->first;
+                return i.Address == *added;
             });
             if (resultEntry == inv.Items.end()) { Stop(Msg::TrF("stop_unexpected_result")); return; }
             const auto result = Identity(c, kBagInventoryId, *resultEntry, nullptr, nullptr, true);
             if (!result.modsKnown) { RequestScan(c, 1); return; }
-            if (!SameIdentity(result, additions.begin()->second)) { RequestScan(c, 1); return; }
+            if (!SameIdentity(result, bag.at(*added))) { RequestScan(c, 1); return; }
             if (TabletCategory(result) != TabletCategory(batches_[batch_][0]) ||
                 result.rarity != batches_[batch_][0].rarity) {
                 Stop(Msg::TrF("stop_unexpected_result")); return;
@@ -4316,7 +4327,7 @@ public:
                 putCells_.push_back({resultEntry->SlotX, resultEntry->SlotY});
             }
             for (const auto& tablet : batches_[batch_]) stashSessionAddresses_.erase(tablet.address);
-            stashSessionAddresses_.insert(additions.begin()->first);
+            stashSessionAddresses_.insert(*added);
             expected_ = bag;
             if (++batch_ == batches_.size()) {
                 ++totals_.round;

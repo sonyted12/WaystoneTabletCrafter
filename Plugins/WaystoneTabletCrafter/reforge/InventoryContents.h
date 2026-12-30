@@ -1,6 +1,9 @@
 #pragma once
 #include "ReforgePlan.h"
 
+#include <algorithm>
+#include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -64,6 +67,31 @@ inline bool SameBagContents(const std::map<uintptr_t, ReforgeItem>& a,
         unmatched.erase(found);
     }
     return unmatched.empty();
+}
+
+// The one item `bag` has more than `before`. Several unidentified results look the same, so the new one is told
+// by its place: the only one where nothing lay before. When the places do not tell (a rescan can move them),
+// it is the one left over after matching the properties. nullopt: more changed than one new item.
+inline std::optional<uintptr_t> NewBagItem(const std::map<uintptr_t, ReforgeItem>& bag,
+                                           const std::map<uintptr_t, ReforgeItem>& before) {
+    auto left = bag;
+    for (const auto& [address, item] : before) {
+        (void)address;
+        const auto same = std::find_if(left.begin(), left.end(),
+            [&](const auto& entry) { return SameTabletProperties(entry.second, item); });
+        if (same == left.end()) return std::nullopt;
+        left.erase(same);
+    }
+    if (left.size() != 1) return std::nullopt;
+    std::optional<uintptr_t> placed;
+    int places = 0;
+    for (const auto& [address, item] : bag) {
+        if (std::any_of(before.begin(), before.end(),
+                [&](const auto& entry) { return entry.second.x == item.x && entry.second.y == item.y; })) continue;
+        ++places;
+        if (SameTabletProperties(item, left.begin()->second)) placed = address;
+    }
+    return places == 1 && placed ? placed : left.begin()->first;
 }
 
 // The tablets one cycle never uses as a reforge input, recognized by Fingerprint wherever they lie:

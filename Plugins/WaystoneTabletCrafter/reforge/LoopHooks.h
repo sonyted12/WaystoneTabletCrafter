@@ -31,6 +31,7 @@ struct CraftStep {
     };
     What        what = What::Working;
     std::string text;
+    bool        none = false;   // OutOfOrbs: there is not one, so no limit was reached
 };
 
 struct LoopOptions {

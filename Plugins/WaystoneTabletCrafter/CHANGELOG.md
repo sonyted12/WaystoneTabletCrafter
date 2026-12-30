@@ -11,6 +11,7 @@
 - Tablet Reforger: the tablets in your inventory stay there and are never reforged. Before, the cycle put them into the stash first.
 - Reforged tablets that fit one of your keep profiles stay in the inventory. The others go back to the stash.
 - With Reforge chosen on the stash bar, inventory tablets with mods from your profiles are marked: a green KEEP when a profile fits, a yellow 1/2 when only some of its mods are there. The stash bar and the message after the cycle count them.
+- Fixed: with several unidentified results the cycle could mistake an older one for the newest.
 - config\craft_log.txt has every step of the reforge cycle, so that a run that stopped can be explained.
 
 ## 1.3.0

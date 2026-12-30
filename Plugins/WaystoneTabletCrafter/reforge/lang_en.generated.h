@@ -222,6 +222,7 @@ inline constexpr PluginSDK::I18n::Entry kPluginLangEn[] = {
     { "status_loop_craft", "Crafting: {what}" },
     { "status_loop_end_full", "Finished: the inventory is full." },
     { "status_loop_end_goal", "Finished: {count} good tablets." },
+    { "status_loop_end_no_orbs", "Finished: no {orb} was found where the orbs are taken from." },
     { "status_loop_end_orbs", "Finished: {orb} reached your limit." },
     { "status_loop_identify", "Doryani identifies the new tablets..." },
     { "status_loop_no_doryani", "The loop needs Doryani near you to identify the new tablets. He was not found here." },

@@ -160,7 +160,23 @@ private:
             seen += m_have[static_cast<int>(orb)] = InOpenTab(ctx, orb);
         }
         m_known = seen > 0 || now - m_begun > std::chrono::milliseconds(kTabReadMs);
+        if (m_known) {
+            CraftLog::Line("loop: the open tab has %d Augmentation, %d Regal, %d Exalted", m_have[static_cast<int>(Orb::Augment)],
+                           m_have[static_cast<int>(Orb::Regal)], m_have[static_cast<int>(Orb::Exalt)]);
+            if (seen == 0) LogInventories(ctx);
+        }
         return m_known;
+    }
+
+    // What the host reads, for a tab where no orb was found.
+    static void LogInventories(const PluginSDK::Context* ctx) {
+        for (const auto& inv : ctx->Inventory.GetAll()) {
+            const std::string name = ctx->Inventory.GetName(inv.InventoryId);
+            const int currency = static_cast<int>(std::count_if(inv.Items.begin(), inv.Items.end(), [](const auto& i) { return i.IsCurrency; }));
+            CraftLog::Line("loop: inventory %d \"%s\" %dx%d, %d items, %d currency%s", inv.InventoryId, name.c_str(),
+                           inv.TotalBoxesX, inv.TotalBoxesY, static_cast<int>(inv.Items.size()), currency,
+                           WaystoneCrafter::IsOpenStash(inv.InventoryId, name, inv.TotalBoxesX, inv.TotalBoxesY) ? ", open stash" : "");
+        }
     }
 
     bool& Allow(Orb orb) {
@@ -186,7 +202,7 @@ private:
 
             if (!ReadTab(ctx, now)) return wait();
             const int have = m_stash ? m_have[static_cast<int>(orb)] : InBag(bag, orb);
-            if (have <= m_leave) return { Step::What::OutOfOrbs, OrbName(orb) };
+            if (have <= m_leave) return { Step::What::OutOfOrbs, OrbName(orb), have <= 0 };
             float x = 0.f, y = 0.f, w = 0.f, h = 0.f;
             if (!WaystoneCrafter::ResolveItemRect(bag, *it, x, y, w, h)) return wait();
             m_x = x + w * 0.5f;
