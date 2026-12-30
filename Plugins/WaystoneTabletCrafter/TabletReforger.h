@@ -45,7 +45,8 @@ using TabletCrafter::kTabletProfileCount;
 using TabletHelperConfig::KeepMod;
 using TabletHelperConfig::KeepProfile;
 
-constexpr int kNameLimit = 40;
+constexpr int   kNameLimit = 40;
+constexpr float kTickGap   = 4.f;    // between the tick box of a profile and its name
 
 // The cycle's key of each tablet type, in the order of the crafter's types.
 inline constexpr std::array<const char*, kTabletProfileCount> kTypeKeys = {
@@ -510,11 +511,19 @@ private:
 
             auto& profiles = m_cfg.Profiles[m_cfg.EditType];
             int& selected  = m_selected[m_cfg.EditType];
+            if (!profiles.empty()) Wrapped(CardUi::kMutedText, "Ticked profiles are used. Click a name to edit that profile.");
             for (int i = 0; i < static_cast<int>(profiles.size()); ++i) {
                 ImGui::PushID(i);
-                const std::string label = profiles[i].name + (profiles[i].on ? "" : " (off)") + "###profile";
-                FlowItem(label.c_str(), i == 0);
-                if (CardUi::Chip(label.c_str(), i == selected)) selected = i;
+                const std::string label = profiles[i].name + "###profile";
+                FlowItem(label.c_str(), i == 0, ImGui::GetFrameHeight() + kTickGap);
+                ImGui::BeginGroup();
+                ImGui::Checkbox("##on", &profiles[i].on);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip(profiles[i].on ? "On: tablets that fit it are kept." : "Off: saved, but not used.");
+                ImGui::SameLine(0.f, kTickGap);
+                // Grey only when it is off: the highlight is the one being edited.
+                const bool plain = profiles[i].on && i != selected;
+                if (plain ? ImGui::Button(label.c_str()) : CardUi::Chip(label.c_str(), i == selected)) selected = i;
+                ImGui::EndGroup();
                 ImGui::PopID();
             }
             FlowItem("+ New", profiles.empty());
@@ -536,10 +545,10 @@ private:
     }
 
     // On the same line while there is room.
-    static void FlowItem(const char* label, bool first) {
+    static void FlowItem(const char* label, bool first, float extra = 0.f) {
         if (first) return;
         const auto& style = ImGui::GetStyle();
-        const float width = ImGui::CalcTextSize(label, nullptr, true).x + style.FramePadding.x * 2.f;
+        const float width = ImGui::CalcTextSize(label, nullptr, true).x + style.FramePadding.x * 2.f + extra;
         const float right = ImGui::GetWindowPos().x + ImGui::GetContentRegionMax().x;
         if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + width < right) ImGui::SameLine();
     }
@@ -548,8 +557,6 @@ private:
         KeepProfile& p = profiles[selected];
         const auto& list = m_lists[m_cfg.EditType];
 
-        ImGui::Checkbox("On", &p.on);
-        ImGui::SameLine();
         ImGui::SetNextItemWidth(230.f);
         InputText("##rfName", "Profile name", p.name, kNameLimit);
         if (ImGui::IsItemDeactivatedAfterEdit() && p.name.find_first_not_of(' ') == std::string::npos) p.name = "Profile";
