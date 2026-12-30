@@ -71,6 +71,7 @@ struct Config {
     bool Rare        = true;
     int  MinUses     = 1;
     int  Speed       = 15;       // of the bench clicks, 0 the slowest, 50 the fastest
+    int  StashSpeed  = 35;       // of taking tablets from the stash and returning them, the same range
     int  EditType    = 0;
     std::string StashTab;        // empty: found by its name
     bool Loop        = false;    // identify and craft the results, reforge the others again
@@ -93,7 +94,7 @@ struct Config {
 
 inline nlohmann::json ToJson(const Config& cfg) {
     nlohmann::json root{ { "Version", 1 },           { "Magic", cfg.Magic }, { "Rare", cfg.Rare },
-                         { "MinUses", cfg.MinUses }, { "Speed", cfg.Speed }, { "EditType", cfg.EditType },
+                         { "MinUses", cfg.MinUses }, { "Speed", cfg.Speed }, { "StashSpeed", cfg.StashSpeed }, { "EditType", cfg.EditType },
                          { "StashTab", cfg.StashTab },
                          { "Loop", cfg.Loop },               { "Augment", cfg.Orbs.Augment },
                          { "Regal", cfg.Orbs.Regal },        { "Exalt", cfg.Orbs.Exalt },
@@ -137,6 +138,7 @@ inline bool FromJson(const std::string& text, Config& out) {
     cfg.Rare     = readBool(root, "Rare", cfg.Rare);
     cfg.MinUses  = readInt(root, "MinUses", 1, 10, cfg.MinUses);
     cfg.Speed    = readInt(root, "Speed", 0, 50, cfg.Speed);
+    cfg.StashSpeed = readInt(root, "StashSpeed", 0, 50, cfg.StashSpeed);
     cfg.EditType = readInt(root, "EditType", 0, kTabletProfileCount - 1, cfg.EditType);
     cfg.StashTab = readText(root, "StashTab");
     cfg.Loop            = readBool(root, "Loop", cfg.Loop);
@@ -346,12 +348,15 @@ public:
         m_logged[0].clear();
         m_logged[1].clear();
         const auto timing = TabletReforgeDefaults::TimingForSpeed(m_cfg.Speed);
+        const auto stash = TabletReforgeDefaults::StashTimingForSpeed(m_cfg.StashSpeed);
+        m_cycle.SetStashTiming(stash.inputPulseMs, stash.pauseMs);
         m_cycle.RequestStashCycle(ctx, Rules(type), m_cfg.RarityMask(), timing.transferDelayMs,
                                   timing.inputPulseMs, m_cfg.StashTab, Loop());
         m_looping = m_cfg.Loop;
         m_shown = true;
         m_lastActive = Clock::now();
         CraftLog::Line("--- Reforge cycle%s: %s", m_looping ? " with crafting" : "", Busy() ? TabletCrafter::kTabletTypeNames[type] : Status().c_str());
+        if (Busy()) CraftLog::Line("cycle: bench speed %d, stash speed %d", m_cfg.Speed, m_cfg.StashSpeed);
     }
 
     void Stop() {
@@ -704,6 +709,10 @@ private:
             CardUi::RowLabel("Bench speed", 145.f, 220.f);
             ImGui::SliderInt("##rfSpeed", &m_cfg.Speed, 0, 50, "%d", ImGuiSliderFlags_AlwaysClamp);
             CardUi::HelpMarker("0 is the slowest, 50 the fastest. Lower it if the game misses a tablet.");
+            CardUi::RowLabel("Stash speed", 145.f, 220.f);
+            ImGui::SliderInt("##rfStashSpeed", &m_cfg.StashSpeed, 0, 50, "%d", ImGuiSliderFlags_AlwaysClamp);
+            CardUi::HelpMarker("How fast tablets are taken out of the stash and returned, 0 the slowest, 50 the fastest. "
+                               "Lower it if the game misses clicks. Each tablet is still checked, so there is a limit.");
             CardUi::RowLabel("Take tablets from", 145.f, 220.f);
             TabCombo("##rfTab", "Automatic", m_cfg.StashTab);
             CardUi::HelpMarker("The Fragment stash tab that has the Tablets page. Automatic finds it by its name.");

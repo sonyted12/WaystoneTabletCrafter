@@ -27,6 +27,15 @@ inline TransferTiming TimingForSpeed(int executionSpeed) {
             : (std::max)(12, 20 - (speed - 20) / 3));
     return {transferDelayMs, inputPulseMs};
 }
+// The "stash speed" setting: how long each part of a stash click is held, and below 10 a pause after each tablet.
+struct StashTiming {
+    int inputPulseMs;
+    int pauseMs;
+};
+inline StashTiming StashTimingForSpeed(int stashSpeed) {
+    const int speed = std::clamp(stashSpeed, 0, 50);
+    return {40 - speed * 28 / 50, speed < 10 ? (10 - speed) * 40 : 0};
+}
 // The pause the cycle really makes: 9/40 of the asked one, so 10..2100 ms become 10..473 ms.
 inline int EffectiveTransferDelayMs(int transferDelayMs) {
     const int asked = std::clamp(transferDelayMs, kFastestTransferDelayMs, kSlowestTransferDelayMs);

@@ -168,7 +168,12 @@ class TabletReforgeController {
     int activeInputPulseMs_ = 40;
     static constexpr int kNormalClickPulseMs = 40;
     static constexpr int kHoverBeforeClickMs = 132;
-    static constexpr int kStashTabletHoverMs = 28;
+    static constexpr int kStashTabletHoverMs = 20;   // the cursor already lies on the checked tablet
+    int stashPulseMs_ = kNormalClickPulseMs;         // of the clicks that move a tablet (SetStashTiming)
+    int stashPauseMs_ = 0;                           // after each moved tablet
+    // A tablet was taken from the bound page: its page click had long taken effect, so the next ones need no
+    // scan begun after their verdict, only one begun after their hover.
+    bool pageProven_ = false;
     enum class WorldClickPhase { Idle, Hover, ButtonDown };
     WorldClickPhase worldClickPhase_ = WorldClickPhase::Idle;
     // The last ClickWorldPoint refused because a game panel lies over the world (GamePanelOpen).
@@ -2175,7 +2180,10 @@ class TabletReforgeController {
         }
         if (::SendInput(1, &event, sizeof(INPUT)) != 1) { Stop(Msg::TrF("stop_input_blocked")); return true; }
         if (event.type == INPUT_MOUSE && event.mi.dwFlags == MOUSEEVENTF_LEFTDOWN) ownedButton_ = true;
-        if (event.type == INPUT_MOUSE && event.mi.dwFlags == MOUSEEVENTF_LEFTUP) ownedButton_ = false;
+        if (event.type == INPUT_MOUSE && event.mi.dwFlags == MOUSEEVENTF_LEFTUP) {
+            ownedButton_ = false;
+            if (stashStage_ == StashStage::WaitPull) RequestScan(c, 1);   // read while Ctrl goes up
+        }
         if (event.type == INPUT_KEYBOARD && event.ki.dwFlags == 0) ownedCtrl_ = true;
         if (event.type == INPUT_KEYBOARD && (event.ki.dwFlags & KEYEVENTF_KEYUP)) ownedCtrl_ = false;
         inputDue_ = now + std::chrono::milliseconds(activeInputPulseMs_);
@@ -2194,6 +2202,7 @@ class TabletReforgeController {
     // Nothing read of the page before counts for the next binding.
     void UnbindStashPage() {
         stashInventoryId_ = 0;
+        pageProven_ = false;
         pageSight_.Reset();
         pageLoss_.Unbound();
         pageBindScans_.Reset();
@@ -3550,6 +3559,7 @@ class TabletReforgeController {
             stashPendingItem_ = std::move(pending); stashExpectedBag_ = bag;
             stashBagStamp_ = snapshot.ScanStamp;
             stashStage_ = StashStage::CheckTabletTooltip; stashActionAt_ = now;
+            if (stashInventoryId_ > 0) RequestScan(c, stashInventoryId_);
             status_ = Msg::TrF("status_checking_tablet");
             return;
         }
@@ -3619,8 +3629,8 @@ class TabletReforgeController {
             }
             pendingCleared_ = true;
             // The withdrawal click waits for a scan of the bound page begun after this verdict
-            // (TabletReforgeGuards::DecideWithdrawalClick).
-            MarkBoundPage(c);
+            // (TabletReforgeGuards::DecideWithdrawalClick), or after the hover (pageProven_).
+            if (!pageProven_) MarkBoundPage(c);
             stashStage_ = StashStage::CheckTabletTooltip; stashActionAt_ = now;
             status_ = Msg::TrF("status_text_verified");
             return;
@@ -3684,7 +3694,7 @@ class TabletReforgeController {
                 }
                 pendingCleared_ = true;   // proven not Sanctified: the next ticks only revalidate and click
                 // As after the copied text: the click waits for a scan begun after this verdict.
-                MarkBoundPage(c);
+                if (!pageProven_) MarkBoundPage(c);
             }
             const auto match = ReadBoundPage(c, stashCategories_[stashCategory_]);
             const auto item = std::find_if(match.inventory.Items.begin(), match.inventory.Items.end(), [&](const auto& entry) {
@@ -3727,7 +3737,7 @@ class TabletReforgeController {
             // The scan stamp can advance while the tooltip is read: the transfer is judged from the newest
             // unchanged bag.
             stashBagStamp_ = snapshot.ScanStamp;
-            if (!ClickStashControl(c, *point, true, {stashTargets_->grid}, 0, kStashTabletHoverMs)) {
+            if (!ClickStashControl(c, *point, true, {stashTargets_->grid}, stashPulseMs_, kStashTabletHoverMs)) {
                 Stop(Msg::TrF("stop_ctrl_click")); return;
             }
             // A retry of this withdrawal needs a scan begun after this click.
@@ -3820,7 +3830,10 @@ class TabletReforgeController {
                 exclusions_.Excluded(received)) {
                 Stop(Msg::TrF("stop_withdraw_mismatch")); return;
             }
-            if (!CursorProvenEmpty(c)) return;
+            // The one tablet this click could have picked up lies in the bag, so it is not on the cursor. After
+            // a retry or a pause a second click may have done something else.
+            if ((stashPullRetries_ != 0 || pullAfterPause_) && !CursorProvenEmpty(c)) return;
+            pageProven_ = !pullAfterPause_;
             stashSessionAddresses_.insert(additions.begin()->first);
             // The cached page drops the emptied cell instead of a new UI walk, and a stash reading that still
             // lists the withdrawn tablet never offers it again.
@@ -3828,7 +3841,7 @@ class TabletReforgeController {
             stashSkippedAddresses_.insert(stashPendingItem_->address);
             hoverItem_ = 0;   // the next tablet starts its own hover budget
             stashExpectedBag_ = bag; stashPendingItem_.reset(); stashPullRetries_ = 0; stashStage_ = StashStage::ReadPage;
-            stashActionAt_ = now;
+            stashActionAt_ = now + std::chrono::milliseconds(stashPauseMs_);
             // A pause during this withdrawal: the page shown now is not known.
             if (pullAfterPause_) RestartStashNavigation(now);
             return;
@@ -3857,7 +3870,7 @@ class TabletReforgeController {
                     if (!CursorProvenEmpty(c)) return;
                     stashSessionAddresses_.erase(address);
                     stashExpectedBag_ = bag; stashDepositItem_.reset(); stashStage_ = StashStage::Deposit;
-                    stashActionAt_ = now;
+                    stashActionAt_ = now + std::chrono::milliseconds(stashPauseMs_);
                     status_ = Msg::TrF("status_returning");
                 } else {
                     // A newer scan may still precede the queued click or the server's update: an unchanged
@@ -3934,7 +3947,7 @@ class TabletReforgeController {
             const auto rect = ResolveItemRect(snapshot.Value, *tablet, HasItemRects(snapshot.Value), true,
                 static_cast<float>(width_), static_cast<float>(height_));
             if (!rect || !Click(c, {static_cast<LONG>(rect->x + rect->w / 2),
-                static_cast<LONG>(rect->y + rect->h / 2)}, true)) {
+                static_cast<LONG>(rect->y + rect->h / 2)}, true, stashPulseMs_)) {
                 status_ = Msg::TrF("status_wait_deposit_input");
                 RequestScan(c, 1);
                 stashActionAt_ = now;
@@ -3955,6 +3968,12 @@ public:
         ReleaseInput(); ReleaseWorldClick();
         ctx_ = nullptr;
         SettleClipboardBeforeLeaving();
+    }
+    // How long each part of a click that moves a tablet out of or into the stash is held, and the pause after
+    // it. A retry keeps the slow pace.
+    void SetStashTiming(int pulseMs, int pauseMs) {
+        stashPulseMs_ = std::clamp(pulseMs, 12, kNormalClickPulseMs);
+        stashPauseMs_ = std::clamp(pauseMs, 0, 1000);
     }
     bool DebugCaptureActive() const { return debugRecording_; }
     void StartDebugCapture(const std::filesystem::path& directory) {
