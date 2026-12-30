@@ -176,7 +176,7 @@ public:
             if (UsesReforger() && ImGui::BeginTabItem("Tablet Reforger")) {
                 const int before = m_tablet.Settings().TabletTypeFilter;
                 int type = before;
-                if (m_reforger.DrawSettings(type, m_tablet.Tablets(), Hotkeys::Get().Reforge)) {
+                if (m_reforger.DrawSettings(ctx(), type, m_tablet.Tablets(), Hotkeys::Get().Reforge)) {
                     StopAll("Stopped: the reforge cycle starts.");
                     m_reforger.Start(ctx(), type);
                 }

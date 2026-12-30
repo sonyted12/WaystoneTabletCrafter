@@ -104,12 +104,15 @@
     <ClInclude Include="OrbUse.h" />
     <ClInclude Include="ItemRect.h" />
     <ClInclude Include="TabletReforger.h" />
+    <ClInclude Include="LoopCrafter.h" />
+    <ClInclude Include="OrbChoice.h" />
     <ClInclude Include="reforge\CycleGuards.h" />
     <ClInclude Include="reforge\GameText.generated.h" />
     <ClInclude Include="reforge\GameText.h" />
     <ClInclude Include="reforge\InventoryContents.h" />
     <ClInclude Include="reforge\ItemRects.h" />
     <ClInclude Include="reforge\KeepProfiles.h" />
+    <ClInclude Include="reforge\LoopHooks.h" />
     <ClInclude Include="reforge\ReforgeDefaults.h" />
     <ClInclude Include="reforge\ReforgeInputs.h" />
     <ClInclude Include="reforge\ReforgePlan.h" />

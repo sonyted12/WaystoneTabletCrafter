@@ -18,6 +18,7 @@
 #include "CycleGuards.h"
 #include "ReforgeDefaults.h"
 #include "StatusText.h"
+#include "LoopHooks.h"
 #include <Windows.h>
 #include <chrono>
 #include <cstring>
@@ -64,7 +65,8 @@ class TabletReforgeController {
     enum class StashStage { Idle, PendingStart, NavigateTab, NavigateCategory, NavigatePage, AwaitPage,
         ReadPage, WaitPull, CheckTabletTooltip, WaitTabletClipboard, Deposit, WaitDeposit, Finished,
         CloseStashForBench, WaitStashClosed, FindBench, WaitBenchOpen, ForgePass,
-        CloseBenchForStash, WaitBenchClosed, FindStash, WaitStashOpen };
+        CloseBenchForStash, WaitBenchClosed, FindStash, WaitStashOpen,
+        FindIdentifier, WaitIdentifierMenu, WaitIdentified, CloseIdentifier, Craft };
     Phase phase_ = Phase::Idle;
     uint64_t identityCacheArea_ = ~0ull, identityCacheStamp_ = 0;
     std::map<uintptr_t, ReforgeItem> identityCache_;
@@ -224,6 +226,17 @@ class TabletReforgeController {
     float lastLookX_ = 0, lastLookY_ = 0;   // where the player stood (PlayerWalkedSinceLastLook)
     bool lastLookValid_ = false;
 
+    // Waystone & Tablet Crafter: the loop (LoopHooks.h). The places of the last pass's results, of all the
+    // cycle's tablets and of the player's own ones, kept while they are identified and crafted.
+    LoopOptions loop_;
+    LoopTotals totals_;
+    bool loopCraftDue_ = false;
+    std::vector<BagCell> loopResults_, loopInputs_, loopHeld_;
+    std::optional<Msg::Line> loopEnd_;     // why the loop ends; the leftovers go back to the stash first
+    TabletReforgeGuards::AttemptBudget identifierClicks_, identifyClicks_;
+    bool menuTextsLogged_ = false;
+    static constexpr int kIdentifyWaitMs = 2500;
+
     // The StashObjects entity scan, held while the cycle looks for the stash object.
     TabletReforgeGuards::ScanFlagLease scanFlags_;
     const PluginSDK::Context* ctx_ = nullptr;
@@ -288,8 +301,10 @@ class TabletReforgeController {
     // Stash, Bench: the object in the world, projected to worldClickClient_. UiButton: a walked control
     // (worldClickNode_, the Tablets subtab). StashTab: a stash tab button or the list toggle the host names
     // (worldClickTab_). None: nothing goes down.
-    enum class WorldTarget { None, Stash, Bench, UiButton, StashTab };
-    static bool IsWorldObject(WorldTarget target) { return target == WorldTarget::Stash || target == WorldTarget::Bench; }
+    enum class WorldTarget { None, Stash, Bench, Identifier, UiButton, StashTab };
+    static bool IsWorldObject(WorldTarget target) {
+        return target == WorldTarget::Stash || target == WorldTarget::Bench || target == WorldTarget::Identifier;
+    }
     WorldTarget worldClickTarget_ = WorldTarget::None;
     POINT worldClickClient_{};
     BenchNode worldClickNode_;
@@ -1439,6 +1454,7 @@ class TabletReforgeController {
     std::optional<POINT> WorldTargetNow(const PluginSDK::Context* c) {
         if (worldClickTarget_ == WorldTarget::Stash) return FindOwnStashScreenPoint(c);
         if (worldClickTarget_ == WorldTarget::Bench) return FindBenchScreenPoint(c);
+        if (worldClickTarget_ == WorldTarget::Identifier) return FindIdentifierScreenPoint(c);
         return std::nullopt;
     }
     // The target checks right before the button (CycleGuards.h DecideWorldPress). Stash or bench object: the
@@ -2291,6 +2307,253 @@ class TabletReforgeController {
             stashStage_ = StashStage::CloseBenchForStash;
         }
     }
+    // ---- Waystone & Tablet Crafter: the loop ----
+    static bool HasCell(const std::vector<BagCell>& cells, int x, int y) {
+        return std::find(cells.begin(), cells.end(), BagCell{x, y}) != cells.end();
+    }
+    // A pass is done: remembers where its results, the tablets still to reforge and the player's own lie.
+    void RememberLoopCells(const std::map<uintptr_t, ReforgeItem>& bag) {
+        loopInputs_.clear(); loopHeld_.clear();
+        for (const auto& [address, item] : bag) {
+            if (!LooksLikeTablet(item.path, item.baseType)) continue;
+            if (stashSessionAddresses_.contains(address)) loopInputs_.push_back({item.x, item.y});
+            else if (BagTabletStays(item)) loopHeld_.push_back({item.x, item.y});
+        }
+        loopCraftDue_ = true;
+    }
+    // The tablets were identified or crafted: everything read of them before is out of date.
+    void RestoreLoopCells(const PluginSDK::Context* c, const PluginSDK::InventorySnapshot& snapshot) {
+        modsCache_.Clear(); identityCache_.clear(); parsedCache_.clear(); identityCacheStamp_ = 0;
+        const auto& bag = Bag(c, snapshot.Value, snapshot.AreaChangeCounter, snapshot.ScanStamp);
+        stashSessionAddresses_.clear();
+        for (const auto& [address, item] : bag) {
+            if (!LooksLikeTablet(item.path, item.baseType)) continue;
+            if (HasCell(loopInputs_, item.x, item.y)) stashSessionAddresses_.insert(address);
+            else if (HasCell(loopHeld_, item.x, item.y)) exclusions_.AddHeld(item);
+        }
+    }
+    // Every result of the last pass is identified. nullopt: a result cannot be read right now.
+    std::optional<bool> LoopResultsIdentified(const PluginSDK::Context* c, const PluginSDK::InventorySnapshot& snapshot) const {
+        if (!snapshot.Ready) return std::nullopt;
+        size_t seen = 0;
+        bool all = true;
+        for (const auto& item : snapshot.Value.Items) {
+            if (!HasCell(loopResults_, item.SlotX, item.SlotY)) continue;
+            const auto mods = c->Inventory.ReadItemMods(item.Address);
+            if (!mods.Valid) return std::nullopt;
+            ++seen;
+            all = all && mods.IsIdentified;
+        }
+        if (seen != loopResults_.size()) return std::nullopt;
+        return all;
+    }
+    // Where the cycle goes once the bench is closed.
+    StashStage AfterBench(const PluginSDK::Context* c) {
+        if (!loop_.on || !loopCraftDue_ || LoopResultsIdentified(c, ReadBag(c)).value_or(false)) return StashStage::FindStash;
+        identifierClicks_.Reset(); identifyClicks_.Reset();
+        return StashStage::FindIdentifier;
+    }
+    static bool NamesIdentifier(const std::wstring& path) {
+        return NormalizeIdentifier(GameText::WideToUtf8(path)).find("doryani") != std::string::npos;
+    }
+    // Doryani stands in this area. Otherwise the log gets the names of who does.
+    static bool IdentifierInArea(const PluginSDK::Context* c) {
+        const auto snapshot = c->Game.GetSnapshot();
+        if (std::any_of(snapshot.Entities.begin(), snapshot.Entities.end(),
+                        [](const auto& e) { return e.IsValid && NamesIdentifier(e.Path); })) return true;
+        int left = 40;
+        for (const auto& e : snapshot.Entities) {
+            if (!e.IsValid || e.EntityType != PluginSDK::EntityType::NPC || left-- <= 0) continue;
+            CraftLog::Line("loop: NPC %s", GameText::WideToUtf8(e.Path).c_str());
+        }
+        return false;
+    }
+    std::optional<POINT> FindIdentifierScreenPoint(const PluginSDK::Context* c) {
+        if (!c || !Foreground(c)) return std::nullopt;
+        RECT client{};
+        const HWND gameWindow = c->Game.GetGameWindow();
+        if (!gameWindow || !::GetClientRect(gameWindow, &client)) return std::nullopt;
+        std::vector<POINT> npcs, others;
+        const auto snapshot = c->Game.GetSnapshot();
+        for (const auto& entity : snapshot.Entities) {
+            if (!entity.IsValid || !NamesIdentifier(entity.Path) || !entity.Components.Targetable) continue;
+            const auto targetable = c->Components.ReadTargetable(entity.Components.Targetable);
+            if (!targetable.Valid || !targetable.IsTargetable || targetable.HiddenFromPlayer) continue;
+            float x = 0, y = 0;
+            if (!c->Render.WorldToScreen(entity.WorldX, entity.WorldY,
+                entity.WorldZ + entity.ModelBoundsZ * .5f, x, y)) continue;
+            if (!std::isfinite(x) || !std::isfinite(y) || x < 1 || y < 1 ||
+                x >= client.right - 1 || y >= client.bottom - 1) continue;
+            (entity.EntityType == PluginSDK::EntityType::NPC ? npcs : others)
+                .push_back({static_cast<LONG>(std::lround(x)), static_cast<LONG>(std::lround(y))});
+        }
+        const auto& matches = npcs.empty() ? others : npcs;
+        if (matches.size() != 1) return std::nullopt;
+        // People stand close together there: his name plate is a surer target than his body.
+        const auto body = matches.front();
+        std::vector<BenchNode> nodes;
+        int budget = 4000;
+        ReadUi(c, c->Ui.GetGameUiRoot(), budget, nodes);
+        std::optional<POINT> plate;
+        LONG nearest = 90 * client.bottom / 1080;
+        for (const auto& node : nodes) {
+            if (GameText::FoldCase(GameText::TrimSpaces(node.text)) != "doryani" || !(node.w > 8) || !(node.h > 6)) continue;
+            const POINT at{static_cast<LONG>(std::lround(node.CenterX())), static_cast<LONG>(std::lround(node.CenterY()))};
+            const LONG away = (std::max)(std::abs(at.x - body.x), std::abs(at.y - body.y));
+            if (away <= nearest) { nearest = away; plate = at; }
+        }
+        return plate ? plate : std::optional<POINT>(body);
+    }
+    // An entry in the menu of an NPC (English client). `log`: the texts on screen go to the log when it is not
+    // there.
+    static constexpr const char* kIdentifyEntry = "identify items";
+    static constexpr const char* kLeaveEntry = "goodbye";
+    std::optional<BenchNode> FindMenuEntry(const PluginSDK::Context* c, const char* entry, bool log = false) {
+        std::vector<BenchNode> nodes;
+        int budget = 8000;
+        ReadUi(c, c->Ui.GetGameUiRoot(), budget, nodes);
+        std::optional<BenchNode> best;
+        for (const auto& node : nodes) {
+            if (node.text.empty() || !(node.w > 1) || !(node.h > 1) || node.x < 0 || node.y < 0 ||
+                node.x + node.w > width_ || node.y + node.h > height_) continue;
+            if (GameText::FoldCase(GameText::TrimSpaces(node.text)) != entry) continue;
+            if (!best || node.w * node.h < best->w * best->h) best = node;
+        }
+        if (!best && log && !menuTextsLogged_) {
+            menuTextsLogged_ = true;
+            int left = 60;
+            for (const auto& node : nodes) {
+                if (node.text.empty() || node.text.size() > 40 || !(node.w > 1) || left <= 0) continue;
+                bool chat = false;   // never what other players write
+                for (int at = static_cast<int>(&node - nodes.data()); at >= 0 && !chat; at = nodes[at].parent)
+                    chat = NormalizeIdentifier(nodes[at].name).find("chat") != std::string::npos;
+                if (chat) continue;
+                --left;
+                CraftLog::Line("loop: on screen [%s] \"%s\" at %.0f,%.0f", node.name.c_str(), node.text.c_str(), node.x, node.y);
+            }
+        }
+        return best;
+    }
+    // Doryani: click, choose "Identify Items", wait for the results, close the menu.
+    void TickIdentifier(const PluginSDK::Context* c, Clock::time_point now) {
+        if (stashStage_ == StashStage::FindIdentifier) {
+            if (!worldClickThrottle_.Due(now)) return;
+            worldClickThrottle_.Refused(now, TabletReforgeGuards::kWorldClickRetryMs);
+            const auto point = FindIdentifierScreenPoint(c);
+            if (!point) { status_ = Msg::TrF("status_loop_wait_doryani"); return; }
+            if (InventoryPanelSeenOpen(c)) { status_ = CloseInventoryStatus(); RequestScan(c, 1); return; }
+            if (!ClickWorldPoint(c, *point, WorldTarget::Identifier)) {
+                status_ = WorldClickRefused(c, Msg::Key("status_loop_wait_doryani"));
+                return;
+            }
+            worldClickThrottle_.Reset();
+            FirstWorldObjectClick(c, identifierClicks_);
+            menuTextsLogged_ = false;
+            stashStage_ = StashStage::WaitIdentifierMenu; stashActionAt_ = now;
+            status_ = Msg::TrF("status_loop_open_doryani");
+            return;
+        }
+        if (now - stashActionAt_ < std::chrono::milliseconds(kOpenLookMs)) return;
+        if (stashStage_ == StashStage::WaitIdentifierMenu) {
+            stashActionAt_ = now;
+            if (LoopResultsIdentified(c, ReadBag(c)).value_or(false)) { stashStage_ = StashStage::CloseIdentifier; return; }
+            if (const auto button = FindMenuEntry(c, kIdentifyEntry)) {
+                if (identifyClicks_.Exhausted(3)) { Stop(Msg::TrF("stop_loop_not_identified")); return; }
+                if (!ClickUiButton(c, *button)) return;
+                identifyClicks_.Count();
+                stashStage_ = StashStage::WaitIdentified;
+                status_ = Msg::TrF("status_loop_identify");
+                return;
+            }
+            // The click met somebody else beside him: that menu is left again.
+            if (const auto leave = FindMenuEntry(c, kLeaveEntry)) { ClickUiButton(c, *leave); return; }
+            if (PlayerWalkedSinceLastLook(c)) return;
+            if (identifierClicks_.Exhausted()) {
+                FindMenuEntry(c, kIdentifyEntry, true);
+                Stop(Msg::TrF("stop_loop_no_menu", { { "count", std::to_string(TabletReforgeGuards::kMaxClickAttempts) } }));
+                return;
+            }
+            const auto point = FindIdentifierScreenPoint(c);
+            if (point && ClickWorldPoint(c, *point, WorldTarget::Identifier)) {
+                identifierClicks_.Count();
+                if (identifierClicks_.Exhausted(3)) FindMenuEntry(c, kIdentifyEntry, true);
+            }
+            return;
+        }
+        if (stashStage_ == StashStage::WaitIdentified) {
+            RequestScan(c, 1);
+            if (LoopResultsIdentified(c, ReadBag(c)).value_or(false)) {
+                CraftLog::Line("loop: %d results identified", static_cast<int>(loopResults_.size()));
+                stashStage_ = StashStage::CloseIdentifier; stashActionAt_ = now;
+                return;
+            }
+            // The menu can still be there (the click missed) or closed by itself: it is looked for again.
+            if (now - stashActionAt_ >= std::chrono::milliseconds(kIdentifyWaitMs)) {
+                stashStage_ = StashStage::WaitIdentifierMenu; stashActionAt_ = now;
+            }
+            return;
+        }
+        // CloseIdentifier. Without a panel an Escape would open the game's own menu.
+        stashActionAt_ = now;
+        status_ = Msg::TrF("status_loop_close_doryani");
+        if (const auto leave = FindMenuEntry(c, kLeaveEntry)) { ClickUiButton(c, *leave); return; }
+        if (InventoryPanelSeenOpen(c)) { PressEscape(c); return; }
+        stashStage_ = StashStage::FindStash;
+    }
+    void EndLoop(Msg::Line why) {
+        CraftLog::Line("loop: ends, %s", Msg::Render(why, Msg::EnglishText).c_str());
+        loopEnd_ = std::move(why);
+        stashFromExhaustion_ = true;
+        stashDepositIneligibleOnly_ = false;
+    }
+    void TickCraft(const PluginSDK::Context* c, const PluginSDK::InventorySnapshot& snapshot, Clock::time_point now) {
+        const auto step = loop_.tick(c, window_);
+        const std::string doing = loop_.doing ? loop_.doing() : std::string();
+        if (!doing.empty()) status_ = Msg::TrF("status_loop_craft", { { "what", doing } });
+        std::optional<Msg::Line> end;
+        switch (step.what) {
+            case CraftStep::What::Working:  return;
+            case CraftStep::What::Progress: stepClock_.Restart(now); return;
+            case CraftStep::What::Failed:   Stop(Msg::TrF("stop_loop_craft", { { "why", step.text } })); return;
+            case CraftStep::What::OutOfOrbs: end = Msg::TrF("status_loop_end_orbs", { { "orb", step.text } }); break;
+            case CraftStep::What::Done: break;
+        }
+        RestoreLoopCells(c, snapshot);
+        // A result that fits a profile stays in the bag and is never an input again. Nothing is remembered
+        // before every result can be read.
+        std::vector<const ReforgeItem*> good;
+        for (const auto& [address, item] : identityCache_) {
+            if (!HasCell(loopResults_, item.x, item.y)) continue;
+            const auto parsed = parsedCache_.find(address);
+            if (parsed == parsedCache_.end() || !item.modsKnown || !item.identified) { RequestScan(c, 1); return; }
+            const std::string category = TabletCategory(item);
+            const auto rule = std::find_if(stashTypeRules_.begin(), stashTypeRules_.end(),
+                                           [&](const auto& t) { return t.key == category; });
+            if (rule != stashTypeRules_.end() && rule->enabled && KeepFilterKeeps(*rule, parsed->second, category))
+                good.push_back(&item);
+        }
+        for (const auto* item : good) exclusions_.AddResult(*item);
+        totals_.kept += static_cast<int>(good.size());
+        CraftLog::Line("loop: round %d, %d results, %d to keep, %d kept so far", totals_.round,
+                       static_cast<int>(loopResults_.size()), static_cast<int>(good.size()), totals_.kept);
+        loopCraftDue_ = false; loopResults_.clear();
+        if (!end && totals_.kept >= loop_.stopAfter)
+            end = Msg::TrF("status_loop_end_goal", { { "count", std::to_string(totals_.kept) } });
+        if (end) EndLoop(std::move(*end));
+        // The crafting moved the mouse and used items: the next click waits for an empty cursor.
+        ResetCursorProof(); proveCursorBeforeClick_ = true;
+        stashDepositInit_ = false; stashDepositItem_.reset();
+        stashStage_ = StashStage::Deposit; stashActionAt_ = now;
+        status_ = Msg::TrF("status_loop_sorted");
+    }
+    // Between two rounds only what no bench pass can use goes back to the stash.
+    bool DepositsNow(const std::map<uintptr_t, ReforgeItem>& bag, const PluginSDK::InventoryItem& item) const {
+        const auto known = bag.find(item.Address);
+        if (known == bag.end()) return false;
+        if (stashDepositIneligibleOnly_ || (loop_.on && !stashFromExhaustion_)) return BagTabletReturns(bag, item);
+        return LooksLikeTablet(item.Path, item.BaseTypeName) && !BagTabletStays(known->second);
+    }
+
     bool CycleHasBatch(const PluginSDK::Context* c, const PluginSDK::InventorySnapshot& snapshot) {
         if (!snapshot.Ready) return false;
         const auto& bag = Bag(c, snapshot.Value, snapshot.AreaChangeCounter, snapshot.ScanStamp);
@@ -2348,6 +2611,10 @@ class TabletReforgeController {
             status_ = Msg::TrF("status_wait_inventory_grid");
             RequestScan(c, 1);
             return;
+        }
+        if (loop_.on) {
+            const std::string why = loop_.check(snapshot.Value);
+            if (!why.empty()) { Stop(Msg::TrF("stop_loop_start", { { "why", why } })); return; }
         }
         stashInputMode_ = true; stashUiCategory_ = stashUiPage_ = -1;
         stashStartChecked_ = true;
@@ -2501,6 +2768,9 @@ class TabletReforgeController {
                 return Msg::Key("timeout_tablet_check");
             case StashStage::WaitPull: return Msg::Key("timeout_withdrawal");
             case StashStage::Deposit: case StashStage::WaitDeposit: return Msg::Key("timeout_deposit");
+            case StashStage::FindIdentifier: case StashStage::WaitIdentifierMenu: return Msg::Key("timeout_loop_doryani");
+            case StashStage::WaitIdentified: case StashStage::CloseIdentifier: return Msg::Key("timeout_loop_identify");
+            case StashStage::Craft: return Msg::Key("timeout_loop_craft");
             default: return Msg::Key("timeout_no_progress");
         }
     }
@@ -2524,6 +2794,7 @@ class TabletReforgeController {
         if (stashStage_ == StashStage::Finished || stashStage_ == StashStage::Idle ||
             stashStage_ == StashStage::ForgePass) return;
         const auto tickNow = Clock::now();
+        if (!Foreground(c) && stashStage_ == StashStage::Craft) { Stop(Msg::TrF("stop_loop_focus")); return; }
         if (!Foreground(c)) {
             // Paused: what this plugin holds goes up before anything else. A cursor proof starts again after
             // the pause, and a tablet being checked is hovered again rather than judged where the player left
@@ -2586,7 +2857,7 @@ class TabletReforgeController {
             stashStage_ == StashStage::AwaitPage || stashStage_ == StashStage::ReadPage ||
             stashStage_ == StashStage::WaitPull || stashStage_ == StashStage::CheckTabletTooltip ||
             stashStage_ == StashStage::WaitTabletClipboard || stashStage_ == StashStage::Deposit ||
-            stashStage_ == StashStage::WaitDeposit;
+            stashStage_ == StashStage::WaitDeposit || stashStage_ == StashStage::Craft;
         if (Clock::now() >= nextStashScan_) {
             // AwaitPage asks for full scans, which read the bag as well.
             if (stashStage_ != StashStage::AwaitPage) RequestScan(c, 1);
@@ -2680,13 +2951,18 @@ class TabletReforgeController {
                 case BenchSight::Closed:
                     break;
             }
-            targets_.reset(); stashStage_ = StashStage::FindStash;
+            targets_.reset(); stashStage_ = AfterBench(c);
         }
         if (stashStage_ == StashStage::WaitBenchClosed) {
             if (now - stashActionAt_ < std::chrono::milliseconds(132)) return;
             stashActionAt_ = now;
             if (SeeBench(c) != BenchSight::Closed) return;
-            targets_.reset(); stashStage_ = StashStage::FindStash; stashActionAt_ = now;
+            targets_.reset(); stashStage_ = AfterBench(c); stashActionAt_ = now;
+        }
+        if (stashStage_ == StashStage::FindIdentifier || stashStage_ == StashStage::WaitIdentifierMenu ||
+            stashStage_ == StashStage::WaitIdentified || stashStage_ == StashStage::CloseIdentifier) {
+            TickIdentifier(c, now);
+            return;
         }
         if (stashStage_ == StashStage::FindStash) {
             if (TabletStashPanelOpen(c)) { stashStage_ = StashStage::WaitStashOpen; stashActionAt_ = now; }
@@ -2833,6 +3109,7 @@ class TabletReforgeController {
         if (!snapshot.Supported || !snapshot.Ready || snapshot.AreaChangeCounter != area_) {
             RequestScan(c, 1); return;
         }
+        if (stashStage_ == StashStage::Craft) { TickCraft(c, snapshot, now); return; }
         const auto& bag = Bag(c, snapshot.Value, snapshot.AreaChangeCounter, snapshot.ScanStamp);
 
         if (stashStage_ == StashStage::NavigateTab) {
@@ -3028,9 +3305,12 @@ class TabletReforgeController {
                 } else if (FirstBagTabletToReturn(c, snapshot)) {
                     BeginBagTabletReturn(c, Msg::TrF("status_return_filtered_free_space"));
                 } else if (std::any_of(snapshot.Value.Items.begin(), snapshot.Value.Items.end(),
-                               [&](const auto& entry) { return stashSessionAddresses_.contains(entry.Address); })) {
+                               [&](const auto& entry) { return stashSessionAddresses_.contains(entry.Address); }) && !loop_.on) {
                     // Tablets this cycle withdrew fill the bag, and no trio of them fits together.
                     Stop(Msg::TrF("stop_bag_full"));
+                } else if (loop_.on && totals_.round > 0) {
+                    EndLoop(Msg::TrF("status_loop_end_full"));
+                    PauseCycleForStash(Msg::TrF("status_loop_end_full"));
                 } else {
                     // No tablet of this cycle: the bag is full of other items.
                     Stop(Msg::TrF("stop_bag_no_free_cell"));
@@ -3378,6 +3658,17 @@ class TabletReforgeController {
             return;
         }
 
+        if (stashStage_ == StashStage::Deposit && loopCraftDue_ && !stashDepositIneligibleOnly_) {
+            if (!PlayerInventoryGridReady(snapshot.Value)) {
+                status_ = Msg::TrF("status_wait_bag_refresh");
+                RequestScan(c, 1); return;
+            }
+            if (!LoopResultsIdentified(c, snapshot).value_or(false)) { RequestScan(c, 1); return; }
+            RestoreLoopCells(c, snapshot);
+            loop_.begin(loopResults_);
+            stashStage_ = StashStage::Craft; stashActionAt_ = now;
+            return;
+        }
         if (stashStage_ == StashStage::Deposit || stashStage_ == StashStage::WaitDeposit) {
             if (!stashDepositInit_) { stashExpectedBag_ = bag; stashDepositInit_ = true; }
             if (stashStage_ == StashStage::WaitDeposit) {
@@ -3431,11 +3722,8 @@ class TabletReforgeController {
                 RequestScan(c, 1); return;
             }
             const auto tablet = std::find_if(snapshot.Value.Items.begin(), snapshot.Value.Items.end(), [&](const auto& entry) {
-                if (!bag.contains(entry.Address)) return false;
                 // Waystone & Tablet Crafter: only tablets go back. The original empties the whole bag.
-                if (!stashDepositIneligibleOnly_)
-                    return LooksLikeTablet(entry.Path, entry.BaseTypeName) && !BagTabletStays(bag.at(entry.Address));
-                return BagTabletReturns(bag, entry);
+                return DepositsNow(bag, entry);
             });
             if (tablet == snapshot.Value.Items.end()) {
                 if (stashDepositIneligibleOnly_) {
@@ -3452,9 +3740,10 @@ class TabletReforgeController {
                 } else if (stashFromExhaustion_) {
                     stashStage_ = StashStage::Finished; stashCycle_ = false; stashInputMode_ = false;
                     ReleaseScanFlags();
-                    status_ = Msg::TrF("status_finished_returned");
+                    status_ = loopEnd_ ? *loopEnd_ : Msg::TrF("status_finished_returned");
                 } else {
-                    if (stashCategory_ >= stashCategories_.size()) stashCategory_ = stashPage_ = 0;
+                    // In a loop the pages read before have nothing left to take.
+                    if (!loop_.on && stashCategory_ >= stashCategories_.size()) stashCategory_ = stashPage_ = 0;
                     stashUiCategory_ = stashUiPage_ = -1;
                     UnbindStashPage();
                     stashTargets_.reset(); stashPageRefreshAt_ = {};   // walked again after the Ctrl-clicks
@@ -3477,9 +3766,8 @@ class TabletReforgeController {
                 return;
             }
             stashDepositRetries_ = 0;
-            status_ = Msg::TrF("status_returning_count", { { "count", std::to_string(std::count_if(bag.begin(), bag.end(), [&](const auto& entry) {
-                return LooksLikeTablet(entry.second.path, entry.second.baseType) && !BagTabletStays(entry.second);
-            })) } });
+            status_ = Msg::TrF("status_returning_count", { { "count", std::to_string(std::count_if(snapshot.Value.Items.begin(), snapshot.Value.Items.end(),
+                [&](const auto& entry) { return DepositsNow(bag, entry); })) } });
             stashExpectedBag_ = bag; stashDepositItem_ = tablet->Address; stashBagStamp_ = snapshot.ScanStamp;
             stashStage_ = StashStage::WaitDeposit; stashActionAt_ = now; RequestScan(c, 1); return;
         }
@@ -3528,6 +3816,7 @@ public:
     }
     // Draw it with Msg::Render(Status(), PluginSDK::I18n::Tr).
     const Msg::Line& Status() const { return status_; }
+    const LoopTotals& Totals() const { return totals_; }
     // The SDK call a refused Start found missing (nullptr: none), for the plugin's log line.
     const char* MissingHostCapability() const { return missingCapability_; }
     void Stop(Msg::Line reason) {
@@ -3543,6 +3832,8 @@ public:
         tabSelection_.Reset();
         pausedClick_ = TabletReforgeGuards::PausedClick::None; proveCursorBeforeClick_ = false; pullAfterPause_ = false;
         UnbindStashPage();
+        if (stashStage_ == StashStage::Craft && loop_.cancel) loop_.cancel();
+        loopCraftDue_ = false; loopEnd_.reset();
         stashCycle_ = false; stashInputMode_ = false; stashStage_ = StashStage::Idle; stepStage_ = StashStage::Idle;
         stepClock_.Reset();
         stashDepositIneligibleOnly_ = false; stashFromExhaustion_ = false;
@@ -3565,6 +3856,7 @@ public:
     // Tick.
     void DrawingStopped() {
         const auto now = Clock::now();
+        if (stashStage_ == StashStage::Craft) { Stop(Msg::TrF("stop_loop_focus")); return; }
         if (inputPhase_ != InputPhase::Idle || worldClickPhase_ != WorldClickPhase::Idle) {
             ReleaseHeldInputForPause();
             if (stashStage_ != StashStage::ForgePass) {
@@ -3580,7 +3872,7 @@ public:
     }
     void RequestStashCycle(const PluginSDK::Context* c, const std::vector<TabletHelperConfig::TypeConfig>& typeRules,
                            uint8_t rarityMask, int transferDelayMs, int pulseMs,
-                           const std::string& tabletTabName = {}) {
+                           const std::string& tabletTabName = {}, LoopOptions loop = {}) {
         if (Busy() || stashCycle_) return;
         TabletReforgeGuards::HostCapabilities capabilities;
         capabilities.inventorySnapshots = c->Inventory.ReadSnapshot(1).Supported;
@@ -3610,6 +3902,10 @@ public:
         if (stashCategories_.empty() || rarityMask == 0) {
             status_ = Msg::TrF("status_select_category"); return;
         }
+        if (loop.on && !IdentifierInArea(c)) { status_ = Msg::TrF("status_loop_no_doryani"); return; }
+        loop_ = std::move(loop); totals_ = {};
+        loopCraftDue_ = false; loopEnd_.reset();
+        loopResults_.clear(); loopInputs_.clear(); loopHeld_.clear();
         stashCycle_ = true; stashStage_ = StashStage::PendingStart;
         stashStartChecked_ = false; stashActionAt_ = Clock::now();
         UnbindStashPage();
@@ -3851,11 +4147,16 @@ public:
                 Stop(Msg::TrF("stop_unexpected_result")); return;
             }
             if (!CursorProvenEmpty(c)) return;   // nothing else came onto the mouse cursor
-            exclusions_.AddResult(result);
+            ++totals_.sets;
+            // In a loop a result is judged after it was identified and crafted.
+            if (loop_.on) loopResults_.push_back({resultEntry->SlotX, resultEntry->SlotY});
+            else exclusions_.AddResult(result);
             for (const auto& tablet : batches_[batch_]) stashSessionAddresses_.erase(tablet.address);
             stashSessionAddresses_.insert(additions.begin()->first);
             expected_ = bag;
             if (++batch_ == batches_.size()) {
+                ++totals_.round;
+                if (loop_.on) RememberLoopCells(bag);
                 PauseCycleForStash(Msg::TrF("status_pass_complete"));
                 return;
             }

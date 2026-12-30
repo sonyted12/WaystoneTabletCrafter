@@ -7,6 +7,7 @@ Changes for Waystone & Tablet Crafter (December 2026):
 - `KeepProfiles.h` is new: several saved keep profiles per tablet type, with must-have mods and minimum rolls.
 - `TabletRules.h`, `ReforgeInputs.h`: keep profiles decide which tablets stay, when a type has any.
 - `TabletReforgeController.h`, `ReforgeInputs.h`, `InventoryContents.h`: the tablets that are in the inventory at the start stay there and are never reforged. Results that fit a keep profile stay in the inventory too. The return step moves only the other tablets to the stash, not the whole inventory. A start needs 3 free inventory cells. A lost cursor is written to the log.
+- `LoopHooks.h` is new, and `TabletReforgeController.h` has the optional loop: identify the results at Doryani, craft them, keep the ones that fit and reforge the others again.
 - `StatusText.h`: `EnglishText` is inline.
 - `lang_en.generated.h`: texts for the changes above.
 - `TabletReforge.cpp` and `SettingsFile.h` are left out. `../TabletReforger.h` takes their place.

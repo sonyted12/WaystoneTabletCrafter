@@ -8,6 +8,8 @@
 
 #include "CardUi.h"
 #include "CraftLog.h"
+#include "LoopCrafter.h"
+#include "OrbChoice.h"
 #include "TabletCrafter.h"
 
 #include "reforge/TabletReforgeController.h"
@@ -46,6 +48,9 @@ using TabletHelperConfig::KeepMod;
 using TabletHelperConfig::KeepProfile;
 
 constexpr int   kNameLimit = 40;
+constexpr int   kMaxCraftMatched = 3;
+constexpr int   kMaxLeaveOrbs    = 999;
+constexpr int   kMaxStopAfter    = 60;
 constexpr float kTickGap   = 4.f;    // between the tick box of a profile and its name
 
 // The cycle's key of each tablet type, in the order of the crafter's types.
@@ -68,6 +73,10 @@ struct Config {
     int  Speed       = 15;       // of the bench clicks, 0 the slowest, 50 the fastest
     int  EditType    = 0;
     std::string StashTab;        // empty: found by its name
+    bool Loop        = false;    // identify and craft the results, reforge the others again
+    OrbRules Orbs;
+    int  LeaveOrbs   = 0;        // of each orb
+    int  StopAfter   = 10;       // good tablets
 
     uint8_t RarityMask() const { return static_cast<uint8_t>((Magic ? 2 : 0) | (Rare ? 4 : 0)); }
     bool HasProfile(int type) const {
@@ -79,7 +88,11 @@ struct Config {
 inline nlohmann::json ToJson(const Config& cfg) {
     nlohmann::json root{ { "Version", 1 },           { "Magic", cfg.Magic }, { "Rare", cfg.Rare },
                          { "MinUses", cfg.MinUses }, { "Speed", cfg.Speed }, { "EditType", cfg.EditType },
-                         { "StashTab", cfg.StashTab } };
+                         { "StashTab", cfg.StashTab },
+                         { "Loop", cfg.Loop },               { "Augment", cfg.Orbs.Augment },
+                         { "Regal", cfg.Orbs.Regal },        { "Exalt", cfg.Orbs.Exalt },
+                         { "CraftMinMatched", cfg.Orbs.MinMatched },
+                         { "LeaveOrbs", cfg.LeaveOrbs },     { "StopAfter", cfg.StopAfter } };
     root["Profiles"] = nlohmann::json::object();
     for (int i = 0; i < kTabletProfileCount; ++i) {
         auto list = nlohmann::json::array();
@@ -117,6 +130,13 @@ inline bool FromJson(const std::string& text, Config& out) {
     cfg.Speed    = readInt(root, "Speed", 0, 50, cfg.Speed);
     cfg.EditType = readInt(root, "EditType", 0, kTabletProfileCount - 1, cfg.EditType);
     cfg.StashTab = readText(root, "StashTab");
+    cfg.Loop            = readBool(root, "Loop", cfg.Loop);
+    cfg.Orbs.Augment    = readBool(root, "Augment", cfg.Orbs.Augment);
+    cfg.Orbs.Regal      = readBool(root, "Regal", cfg.Orbs.Regal);
+    cfg.Orbs.Exalt      = readBool(root, "Exalt", cfg.Orbs.Exalt);
+    cfg.Orbs.MinMatched = readInt(root, "CraftMinMatched", 0, kMaxCraftMatched, cfg.Orbs.MinMatched);
+    cfg.LeaveOrbs       = readInt(root, "LeaveOrbs", 0, kMaxLeaveOrbs, cfg.LeaveOrbs);
+    cfg.StopAfter       = readInt(root, "StopAfter", 1, kMaxStopAfter, cfg.StopAfter);
     const auto profiles = root.find("Profiles");
     if (profiles != root.end() && profiles->is_object()) {
         for (int i = 0; i < kTabletProfileCount; ++i) {
@@ -228,6 +248,18 @@ public:
     bool Busy() const { return m_cycle.Busy() || m_cycle.StashCycleActive(); }
     std::string Status() const { return TabletReforgeText::Render(m_cycle.Status(), TabletReforgeText::EnglishText); }
 
+    // The next orb for one identified tablet.
+    Orb NextOrbFor(const PluginSDK::InventoryItem& item, const PluginSDK::ItemMods& mods, const OrbRules& rules) const {
+        const int type = TypeIndex(TabletHelper::ClassifyFromText(item.Path, item.BaseTypeName));
+        if (type < 0 || !mods.Valid || !mods.IsIdentified || mods.IsCorrupted) return Orb::None;
+        const auto parsed = TabletReforge::ParseTabletMods(item.Path, item.BaseTypeName, mods);
+        const auto& list = m_lists[type];
+        return NextOrb(parsed, mods.Rarity, kTypeKeys[type], m_cfg.Profiles[type], [&](const std::string& id) {
+            const auto it = std::find_if(list.begin(), list.end(), [&](const ListMod& m) { return m.Id == id; });
+            return it == list.end() ? ModSide{} : ModSide{ it->Affix, !it->Old };
+        }, rules);
+    }
+
     // `type`: the crafter's type filter, 0 = every type with a profile.
     bool CanStart(int type) const {
         if (m_cfg.RarityMask() == 0) return false;
@@ -298,10 +330,11 @@ public:
         m_logged[1].clear();
         const auto timing = TabletReforgeDefaults::TimingForSpeed(m_cfg.Speed);
         m_cycle.RequestStashCycle(ctx, Rules(type), m_cfg.RarityMask(), timing.transferDelayMs,
-                                  timing.inputPulseMs, m_cfg.StashTab);
+                                  timing.inputPulseMs, m_cfg.StashTab, Loop());
+        m_looping = m_cfg.Loop;
         m_shown = true;
         m_lastActive = Clock::now();
-        CraftLog::Line("--- Reforge cycle: %s", Busy() ? TabletCrafter::kTabletTypeNames[type] : Status().c_str());
+        CraftLog::Line("--- Reforge cycle%s: %s", m_looping ? " with crafting" : "", Busy() ? TabletCrafter::kTabletTypeNames[type] : Status().c_str());
     }
 
     void Stop() {
@@ -383,6 +416,7 @@ public:
         ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30.f);
         ImGui::TextColored(CardUi::kAccentAmber, "Tablet Reforger");
         ImGui::TextUnformatted(Status().c_str());
+        DrawTotals();
         if (active) {
             ImGui::TextColored(CardUi::kMutedText, "%s stops", Hotkeys::StopKeys().c_str());
         } else if (bagKeep + bagPartly > 0) {
@@ -393,10 +427,11 @@ public:
     }
 
     // `type` is the filter shared with the crafter and the stash bar. Returns true when Start was pressed.
-    bool DrawSettings(int& type, const std::vector<TabletCrafter::TabletInfo>& tablets, int startKey) {
+    bool DrawSettings(const PluginSDK::Context* ctx, int& type, const std::vector<TabletCrafter::TabletInfo>& tablets, int startKey) {
         bool start = false;
         DrawCycleCard(type, startKey, start);
         ImGui::BeginDisabled(Busy());   // the cycle copied the profiles at its start
+        DrawLoopCard(ctx);
         DrawProfilesCard();
         ImGui::EndDisabled();
         DrawPreviewCard(tablets);
@@ -407,6 +442,65 @@ public:
     }
 
 private:
+    TabletReforge::LoopOptions Loop() {
+        TabletReforge::LoopOptions loop;
+        if (!m_cfg.Loop) return loop;
+        m_crafter.NewRun(m_cfg.Orbs, m_cfg.LeaveOrbs, [this](const auto& item, const auto& mods, const OrbRules& rules) {
+            return NextOrbFor(item, mods, rules);
+        });
+        loop.on        = true;
+        loop.stopAfter = m_cfg.StopAfter;
+        loop.check     = [this](const PluginSDK::Inventory& bag) { return MissingOrb(bag); };
+        loop.begin     = [this](const std::vector<TabletReforge::BagCell>& cells) { m_crafter.Begin(cells); };
+        loop.tick      = [this](const PluginSDK::Context* ctx, HWND game) { return m_crafter.Tick(ctx, game); };
+        loop.doing     = [this] { return m_crafter.Doing(); };
+        loop.cancel    = [this] { m_crafter.Cancel(); };
+        return loop;
+    }
+
+    template <class Fn>
+    static void ForEachOrb(const OrbRules& rules, Fn fn) {
+        if (rules.Augment) fn(Orb::Augment);
+        if (rules.Regal)   fn(Orb::Regal);
+        if (rules.Exalt)   fn(Orb::Exalt);
+    }
+
+    // Why the loop cannot start; empty when it can.
+    std::string MissingOrb(const PluginSDK::Inventory& bag) const {
+        if (!m_cfg.Orbs.Augment && !m_cfg.Orbs.Regal && !m_cfg.Orbs.Exalt) {
+            return "switch on at least one orb under \"Craft After The Reforge\"";
+        }
+        std::string text;
+        ForEachOrb(m_cfg.Orbs, [&](Orb orb) {
+            const int n = LoopCrafter::InBag(bag, orb);
+            if (n > m_cfg.LeaveOrbs || !text.empty()) return;
+            text = std::string(OrbName(orb)) + ": your inventory has " + std::to_string(n);
+            if (m_cfg.LeaveOrbs > 0) text += ", and " + std::to_string(m_cfg.LeaveOrbs) + " stay unused";
+            text += ". Add more or switch it off";
+        });
+        return text;
+    }
+
+    void DrawTotals() const {
+        const auto& t = m_cycle.Totals();
+        if (t.sets == 0) return;
+        std::string text = std::to_string(t.sets) + (t.sets == 1 ? " set" : " sets") + " reforged";
+        if (m_cfg.Loop && m_looping) {
+            text = "Round " + std::to_string((std::max)(1, t.round)) + ": " + std::to_string(t.kept) + " of " +
+                   std::to_string(m_cfg.StopAfter) + " kept, " + text;
+            std::string used;
+            for (const Orb orb : { Orb::Augment, Orb::Regal, Orb::Exalt }) {
+                if (const int n = m_crafter.Used(orb)) used += (used.empty() ? "" : ", ") + std::to_string(n) + " " + ShortName(orb);
+            }
+            if (!used.empty()) text += ", used " + used;
+        }
+        ImGui::TextUnformatted(text.c_str());
+    }
+
+    static const char* ShortName(Orb orb) {
+        return orb == Orb::Augment ? "Augmentation" : orb == Orb::Regal ? "Regal" : "Exalted";
+    }
+
     // The switched-on profile with the most matching mods.
     const KeepProfile* ClosestProfile(int type, const TabletHelper::ParsedTablet& parsed) const {
         const KeepProfile* best = nullptr;
@@ -478,7 +572,8 @@ private:
     void DrawCycleCard(int& type, int startKey, bool& start) {
         if (CardUi::BeginCard("##ReforgeCycle", "Reforge Cycle",
                 "Takes the tablets that fit no profile out of your stash, reforges them three at a time at the "
-                "Forgemaster's Bench, and puts the results back. A result is never reforged again in the same run.")) {
+                "Forgemaster's Bench, and puts the results back. A result is reforged again in the same run only with "
+                "\"Craft After The Reforge\" below.")) {
             if (Busy()) {
                 if (CardUi::DangerButton(("STOP (" + Hotkeys::StopKeys() + ")").c_str())) Stop();
             } else {
@@ -520,6 +615,56 @@ private:
                 "back to the stash.");
             Wrapped(CardUi::kAccentAmber, "Reforging cannot be undone. Check the list below before the first run.");
             if (!m_fileNote.empty()) Wrapped(CardUi::kAccentAmber, m_fileNote.c_str());
+        }
+        CardUi::EndCard();
+    }
+
+    static void Stepper(const char* before, const char* id, int& value, int lo, int hi, const char* after) {
+        ImGui::PushID(id);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(before);
+        ImGui::SameLine();
+        ImGui::BeginDisabled(value <= lo);
+        if (ImGui::Button("-")) --value;
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::TextColored(CardUi::kAccentAmber, "%d", value);
+        ImGui::SameLine();
+        ImGui::BeginDisabled(value >= hi);
+        if (ImGui::Button("+")) ++value;
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::TextUnformatted(after);
+        ImGui::PopID();
+    }
+
+    void DrawLoopCard(const PluginSDK::Context* ctx) {
+        if (CardUi::BeginCard("##ReforgeLoop", "Craft After The Reforge",
+                "Doryani identifies the new tablets, orbs from your inventory try to finish the ones that can still "
+                "fit a profile, the good ones stay in your inventory, and the others are reforged again.")) {
+            ImGui::Checkbox("Craft and reforge again until the stash is empty", &m_cfg.Loop);
+            ImGui::BeginDisabled(!m_cfg.Loop);
+            const auto bag = ctx->Inventory.Get(1);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("Use");
+            const auto chip = [&](Orb orb, bool& on) {
+                const std::string label = std::string(ShortName(orb)) + " " + std::to_string(LoopCrafter::InBag(bag, orb)) +
+                                          "###orb" + std::to_string(static_cast<int>(orb));
+                ImGui::SameLine();
+                if (CardUi::Chip(label.c_str(), on)) on = !on;
+            };
+            chip(Orb::Augment, m_cfg.Orbs.Augment);
+            chip(Orb::Regal, m_cfg.Orbs.Regal);
+            chip(Orb::Exalt, m_cfg.Orbs.Exalt);
+            CardUi::HelpMarker("The numbers are the orbs in your inventory. Regal and Exalted Orbs work on tablets only with "
+                               "the tablet passives of the Atlas tree. An orb that does nothing is left out.");
+            Stepper("Craft only with at least", "min", m_cfg.Orbs.MinMatched, 0, kMaxCraftMatched, "of a profile's mods");
+            Stepper("Leave at least", "leave", m_cfg.LeaveOrbs, 0, kMaxLeaveOrbs, "of each orb");
+            Stepper("Stop after", "stop", m_cfg.StopAfter, 1, kMaxStopAfter, "good tablets");
+            ImGui::EndDisabled();
+            Wrapped(CardUi::kMutedText,
+                "Doryani has to be in view, beside your stash and the bench. He identifies everything in your "
+                "inventory, also your own items. Keep the mouse still while it runs.");
         }
         CardUi::EndCard();
     }
@@ -814,7 +959,9 @@ private:
     std::array<int, kTabletProfileCount>            m_selected{};
     View                                            m_view = View::All;
     char                                            m_search[64] = "";
+    LoopCrafter                                     m_crafter;
     TabletReforge::TabletReforgeController          m_cycle;
+    bool                                            m_looping = false;   // the last run crafted its results
     PluginSDK::EventsService::Token                 m_frames;     // while a cycle runs
     TabletReforgeGuards::DrawingWatch               m_drawing;
     bool                                            m_shown = false;
