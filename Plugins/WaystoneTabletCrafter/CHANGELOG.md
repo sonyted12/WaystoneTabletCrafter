@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.0
+
+- New Tablet Reforger: takes the tablets you do not keep out of your stash, reforges them three at a time at the Forgemaster's Bench, and puts the results back. It needs POE2Fixer 366 or newer. Reforging cannot be undone.
+- Keep profiles: save as many as you want for each tablet type. A tablet that fits any switched-on profile is never reforged, and a type without a profile is left alone.
+- In a profile, choose the mods, how many of them must match, which ones a tablet must have, and the lowest roll that counts. The list shows only the mods that the type can roll, and Selected shows only the ones you chose. A note tells you when no tablet can reach your minimum.
+- Stash bar: a Craft / Reforge switch for tablets. Reforge marks each tablet KEEP or RFG, starts the cycle, or picks full sets of three from the open tab for you to reforge yourself.
+- Only tablets go back to the stash after a reforge. The other items in your inventory stay.
+- A hotkey for the reforge cycle. It is not set until you choose one.
+- The bench cycle is from POEFixer's TabletReforge, so the plugin is now under the GPL-3.0 license.
+
 ## 1.2.0
 
 - Stash bar for tablets: Craft, Take and Stop buttons while the open tab has tablets. The arrows choose one tablet type or all of them.

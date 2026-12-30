@@ -8,6 +8,7 @@
 #pragma once
 
 #include "TabletCrafter.h"
+#include "TabletReforger.h"
 #include "WaystoneCrafter.h"
 
 #include <Windows.h>
@@ -33,6 +34,7 @@ struct Config {
     bool Minimized  = false;
     bool Locked     = false;
     bool Tablets    = false;   // the side of the Maps / Tablets switch
+    bool Reforge    = false;   // the side of the Craft / Reforge switch
     int  ScalePct   = 100;
     int  OpacityPct = 94;
     int  PosX       = kDefaultX;
@@ -45,7 +47,7 @@ struct Config {
     }
 };
 
-enum class Action { None, Craft, Take, Sort, Stop };
+enum class Action { None, Craft, Take, Sort, Reforge, PickReforge, Stop };
 enum class Mode { Hidden, Maps, Tablets };
 
 // The crafters and their counts for this frame. A disabled crafter keeps empty counts.
@@ -54,6 +56,7 @@ struct Source {
     TabletCrafter::Crafter&   Tablets;
     WaystoneCrafter::BarInfo  MapInfo;
     TabletCrafter::BarInfo    TabletInfo;
+    TabletReforger::Reforger* Reforger = nullptr;   // null: switched off
 
     bool HasMaps() const    { return MapInfo.StashOpen && MapInfo.StashMaps > 0; }
     bool HasTablets() const { return TabletInfo.StashOpen && TabletInfo.AllTablets > 0; }
@@ -414,6 +417,13 @@ private:
         char label[64];
 
         DrawSwitch(src, changed);
+        if (src.Reforger) {
+            if (Chip("Craft###sideCraft", !m_cfg.Reforge) && m_cfg.Reforge)    { m_cfg.Reforge = false; changed = true; }
+            ImGui::SameLine(0.f, 2.f);
+            if (Chip("Reforge###sideReforge", m_cfg.Reforge) && !m_cfg.Reforge) { m_cfg.Reforge = true;  changed = true; }
+            ImGui::SameLine(0.f, ImGui::GetStyle().ItemSpacing.x * 2.5f);
+            if (m_cfg.Reforge) return DrawReforge(ctx, src, changed);
+        }
         Action action = Action::None;
         if (CraftButton(ctx, crafter, info, false, changed)) action = Action::Craft;
         if (TakeButton(info.ToTake)) action = Action::Take;
@@ -467,18 +477,66 @@ private:
         return action;
     }
 
-    static bool Chip(const char* label, bool on) {
-        if (on) {
-            ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.12f, 0.36f, 0.46f, 1.f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.16f, 0.44f, 0.56f, 1.f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonActive,  ImVec4(0.10f, 0.30f, 0.39f, 1.f));
-        } else {
-            ImGui::PushStyleColor(ImGuiCol_Text, CardUi::kMutedText);
+    Action DrawReforge(const PluginSDK::Context* ctx, Source& src, bool& changed) {
+        TabletCrafter::Crafter& crafter = src.Tablets;
+        const TabletCrafter::BarInfo& info = src.TabletInfo;
+        auto& cfg = src.Reforger->Settings();
+        const int type = TabletType(crafter);
+        const bool ready = src.Reforger->CanStart(type);
+        char label[64];
+
+        Action action = Action::None;
+        ImGui::BeginDisabled(!ready);
+        if (CardUi::PrimaryButton("Start cycle###cycle")) action = Action::Reforge;
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(info.ToPick == 0);
+        std::snprintf(label, sizeof(label), "Pick %d###pick", info.ToPick);
+        if (ImGui::Button(label)) action = Action::PickReforge;
+        ImGui::EndDisabled();
+        const int step = TypeSelector(type);
+        MinimizeButton(changed);
+
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(CardUi::kMutedText, "Reforge:");
+        ImGui::SameLine();
+        std::snprintf(label, sizeof(label), "Magic %d###magic", info.Reforge[0]);
+        if (Chip(label, cfg.Magic)) { cfg.Magic = !cfg.Magic; changed = true; }
+        ImGui::SameLine();
+        std::snprintf(label, sizeof(label), "Rare %d###rare", info.Reforge[1]);
+        if (Chip(label, cfg.Rare)) { cfg.Rare = !cfg.Rare; changed = true; }
+        ImGui::SameLine();
+        ImGui::TextColored(CardUi::kMutedText, "Uses left at least");
+        ImGui::SameLine();
+        if (ImGui::Button("-##uses") && cfg.MinUses > 1)  { --cfg.MinUses; changed = true; }
+        ImGui::SameLine();
+        ImGui::Text("%d", cfg.MinUses);
+        ImGui::SameLine();
+        if (ImGui::Button("+##uses") && cfg.MinUses < 10) { ++cfg.MinUses; changed = true; }
+
+        ImGui::TextColored(CardUi::kMutedText, "This tab:");
+        ImGui::SameLine();
+        ImGui::TextColored(CardUi::kAccentGreen, "%d keep", info.Keep);
+        ImGui::SameLine();
+        ImGui::TextColored(CardUi::kAccentRed, "%d reforge", info.Reforge[0] + info.Reforge[1]);
+        if (info.NoProfile > 0) {
+            ImGui::SameLine();
+            ImGui::TextColored(CardUi::kMutedText, "%d without a profile", info.NoProfile);
         }
-        const bool clicked = ImGui::Button(label);
-        ImGui::PopStyleColor(on ? 3 : 1);
-        return clicked;
+        InventoryText(info.BagFree);
+        if (!ready) {
+            ImGui::TextColored(CardUi::kAccentAmber, cfg.RarityMask() == 0
+                ? "Choose Magic or Rare." : "No keep profile yet: add one in the plugin's Tablet Reforger tab.");
+        }
+
+        if (step != 0) {
+            crafter.StepType(ctx, step);
+            changed = true;
+        }
+        return action;
     }
+
+    static bool Chip(const char* label, bool on) { return CardUi::Chip(label, on); }
 
     void MinimizeButton(bool& changed) {
         ImGui::SameLine(0.f, ImGui::GetStyle().ItemSpacing.x * 2.5f);

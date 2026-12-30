@@ -50,9 +50,10 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>PLUGIN_EXPORTS;NDEBUG;_WINDOWS;_USRDLL;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>PLUGIN_EXPORTS;NDEBUG;NOMINMAX;WIN32_LEAN_AND_MEAN;_WINDOWS;_USRDLL;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
       <ExceptionHandling>Sync</ExceptionHandling>
       <RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary>
       <AdditionalIncludeDirectories>$(SolutionDir)POEFixer;$(SolutionDir)POEFixer\imgui;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
@@ -69,9 +70,10 @@
       <WarningLevel>Level3</WarningLevel>
       <Optimization>Disabled</Optimization>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>PLUGIN_EXPORTS;_DEBUG;_WINDOWS;_USRDLL;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>PLUGIN_EXPORTS;_DEBUG;NOMINMAX;WIN32_LEAN_AND_MEAN;_WINDOWS;_USRDLL;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
       <ExceptionHandling>Sync</ExceptionHandling>
       <RuntimeLibrary>MultiThreadedDebugDLL</RuntimeLibrary>
       <AdditionalIncludeDirectories>$(SolutionDir)POEFixer;$(SolutionDir)POEFixer\imgui;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
@@ -101,6 +103,31 @@
     <ClInclude Include="CraftLog.h" />
     <ClInclude Include="OrbUse.h" />
     <ClInclude Include="ItemRect.h" />
+    <ClInclude Include="TabletReforger.h" />
+    <ClInclude Include="reforge\CycleGuards.h" />
+    <ClInclude Include="reforge\GameText.generated.h" />
+    <ClInclude Include="reforge\GameText.h" />
+    <ClInclude Include="reforge\InventoryContents.h" />
+    <ClInclude Include="reforge\ItemRects.h" />
+    <ClInclude Include="reforge\KeepProfiles.h" />
+    <ClInclude Include="reforge\ReforgeDefaults.h" />
+    <ClInclude Include="reforge\ReforgeInputs.h" />
+    <ClInclude Include="reforge\ReforgePlan.h" />
+    <ClInclude Include="reforge\ReforgeUiDiscovery.h" />
+    <ClInclude Include="reforge\StatusText.h" />
+    <ClInclude Include="reforge\TabletBonusCatalog.h" />
+    <ClInclude Include="reforge\TabletEligibility.h" />
+    <ClInclude Include="reforge\TabletIdentity.h" />
+    <ClInclude Include="reforge\TabletMatch.h" />
+    <ClInclude Include="reforge\TabletModIds.generated.h" />
+    <ClInclude Include="reforge\TabletReforgeController.h" />
+    <ClInclude Include="reforge\TabletRules.h" />
+    <ClInclude Include="reforge\TabletScanner.h" />
+    <ClInclude Include="reforge\TabletStashDiscovery.h" />
+    <ClInclude Include="reforge\TabletTypes.h" />
+    <ClInclude Include="reforge\TooltipCheck.h" />
+    <ClInclude Include="reforge\lang_en.generated.h" />
+    <ClInclude Include="lib\nlohmann\json.hpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
