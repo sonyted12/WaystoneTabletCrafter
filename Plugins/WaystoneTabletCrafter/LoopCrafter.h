@@ -31,7 +31,11 @@ public:
     // The next orb for one tablet; the rules are without the orbs that turned out not to work.
     using Choose = std::function<Orb(const PluginSDK::InventoryItem&, const PluginSDK::ItemMods&, const OrbRules&)>;
 
-    void NewRun(const OrbRules& rules, int leaveAtLeast, bool fromStash, Choose choose) {
+    // A tablet that needs no orb and fits a profile.
+    using Fits = std::function<bool(const PluginSDK::InventoryItem&, const PluginSDK::ItemMods&)>;
+
+    void NewRun(const OrbRules& rules, int leaveAtLeast, bool fromStash, Choose choose, Fits fits = {}) {
+        m_fits   = std::move(fits);
         m_rules  = rules;
         m_stash  = fromStash;
         m_leave  = leaveAtLeast;
@@ -41,7 +45,10 @@ public:
         m_orbUse.Reset();
     }
 
-    void Begin(const std::vector<TabletReforge::BagCell>& cells) {
+    // `goal`: how many tablets that fit are enough, 0 = all of them are crafted.
+    void Begin(const std::vector<TabletReforge::BagCell>& cells, int goal = 0) {
+        m_goal  = goal;
+        m_good  = 0;
         m_cells = cells;
         m_at    = 0;
         m_phase = Phase::Pick;
@@ -90,8 +97,8 @@ public:
                 if (!m_orbUse.NoEffect()) return { Step::What::Failed, m_orbUse.Error() };
                 // The tablet lies in its place and the orb did nothing: an Atlas passive is missing.
                 CraftLog::Line("loop: %s does not work on tablets here", OrbName(m_orb));
-                Allow(m_orb) = false;
-                if (!m_rules.Augment && !m_rules.Regal && !m_rules.Exalt) {
+                m_rules.On(m_orb) = false;
+                if (!m_rules.Any()) {
                     return { Step::What::Failed, std::string(OrbName(m_orb)) +
                              " does not work on tablets. Check the tablet passives in your Atlas tree" };
                 }
@@ -107,6 +114,7 @@ public:
 
     void Cancel() { Humanizer::Cancel(); }
 
+    const OrbRules& Rules() const { return m_rules; }   // without the orbs that turned out not to work
     int Used(Orb orb) const { return m_used[static_cast<int>(orb)]; }
     const std::string& Doing() const { return m_doing; }
 
@@ -156,13 +164,14 @@ private:
     bool ReadTab(const PluginSDK::Context* ctx, Clock::time_point now) {
         if (m_known) return true;
         int seen = 0;
-        for (const Orb orb : { Orb::Augment, Orb::Regal, Orb::Exalt }) {
+        for (const Orb orb : kAllOrbs) {
             seen += m_have[static_cast<int>(orb)] = InOpenTab(ctx, orb);
         }
         m_known = seen > 0 || now - m_begun > std::chrono::milliseconds(kTabReadMs);
         if (m_known) {
-            CraftLog::Line("loop: the open tab has %d Augmentation, %d Regal, %d Exalted", m_have[static_cast<int>(Orb::Augment)],
-                           m_have[static_cast<int>(Orb::Regal)], m_have[static_cast<int>(Orb::Exalt)]);
+            std::string text;
+            for (const Orb orb : kAllOrbs) text += (text.empty() ? "" : ", ") + std::to_string(m_have[static_cast<int>(orb)]) + " " + OrbName(orb);
+            CraftLog::Line("loop: the open tab has %s", text.c_str());
             if (seen == 0) LogInventories(ctx);
         }
         return m_known;
@@ -177,10 +186,6 @@ private:
                            inv.TotalBoxesX, inv.TotalBoxesY, static_cast<int>(inv.Items.size()), currency,
                            WaystoneCrafter::IsOpenStash(inv.InventoryId, name, inv.TotalBoxesX, inv.TotalBoxesY) ? ", open stash" : "");
         }
-    }
-
-    bool& Allow(Orb orb) {
-        return orb == Orb::Augment ? m_rules.Augment : orb == Orb::Regal ? m_rules.Regal : m_rules.Exalt;
     }
 
     Step PickNext(const PluginSDK::Context* ctx, HWND game, Clock::time_point now) {
@@ -198,7 +203,10 @@ private:
             const auto mods = ctx->Inventory.ReadItemMods(it->Address);
             if (!mods.Valid) return wait();
             const Orb orb = m_choose(*it, mods, m_rules);
-            if (orb == Orb::None) continue;
+            if (orb == Orb::None) {
+                if (m_goal > 0 && m_fits && m_fits(*it, mods) && ++m_good >= m_goal) break;
+                continue;
+            }
 
             if (!ReadTab(ctx, now)) return wait();
             const int have = m_stash ? m_have[static_cast<int>(orb)] : InBag(bag, orb);
@@ -242,6 +250,8 @@ private:
     Choose                              m_choose;
     std::vector<TabletReforge::BagCell> m_cells;
     size_t                              m_at = 0;
+    int                                 m_goal = 0, m_good = 0;
+    Fits                                m_fits;
     Phase                               m_phase = Phase::Pick;
     Orb                                 m_orb = Orb::None;
     float                               m_x = 0.f, m_y = 0.f;

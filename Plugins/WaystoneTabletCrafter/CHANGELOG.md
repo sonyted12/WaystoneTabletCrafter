@@ -2,6 +2,12 @@
 
 ## 1.4.0
 
+- Tablet Crafter, new: it uses the same saved profiles as the Tablet Reforger, several for each tablet type, with must-have mods and minimum rolls. A tablet is done as soon as it fits one ticked profile. A type without a ticked profile is not crafted.
+- Tablet Crafter: no more orbs go on a tablet that can no longer fit any ticked profile. Before, every tablet was filled up to 4 mods. To get 4 mods on the good ones, tick Fill good tablets up to 4 mods.
+- Tablet Crafter: Whole stash tab, in batches. It fills your inventory with tablets from the Tablets page, lets Doryani identify them, crafts them, puts them away and takes the next ones. Choose a stash tab for the good ones and one for the misses, or let the misses go back. Tablets that already fit are left where they are. What is open now works on the open tab and your inventory, as before.
+- Tablet Crafter: orbs from a stash tab or your inventory, how many of each orb to leave, and after how many good tablets it stops. One choice of orbs counts for all tablet types.
+- Your old target mods are kept: each checklist becomes a profile named From Tablet Crafter. It is switched off, because a ticked profile also decides what the reforger keeps. Tick it to use it.
+- Stash bar: a Whole stash tab button beside Inventory and Stash tab.
 - Tablet Reforger, new and off by default: Craft After The Reforge. After each round Doryani identifies the new tablets, and Regal and Exalted Orbs (Orbs of Augmentation too, if you want) go on the ones that can still fit a keep profile. The good ones stay in your inventory, the others are reforged again, and the cycle takes more tablets from the stash until no set is left.
 - An orb is used only when the missing mods still have a free prefix or suffix. You choose how many of a profile's mods a tablet needs first, how many orbs to leave, and after how many good tablets it stops.
 - The orbs come from your stash: the cycle opens the tab that holds them for the crafting, then goes back to the tablets. Open that tab once and the plugin remembers it, or choose it from the list. You can also use orbs from your inventory.

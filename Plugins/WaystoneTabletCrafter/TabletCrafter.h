@@ -18,7 +18,9 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -46,6 +48,8 @@ inline constexpr const char* kTabletTypeNames[kTabletProfileCount + 1] = {
     "All types", "Ritual", "Breach", "Delirium", "Expedition", "Irradiated", "Overseer", "Abyss", "Temple"
 };
 
+// The checklist per type of version 1.3 and before. It is only read, for the profiles that both tablet tabs share
+// now (TabletReforger.h ImportChecklists), and saved as it was, so that an older version still finds it.
 struct TabletProfile {
     int  TargetAffixes     = 4;
     int  MinMatchedTargets = 1;
@@ -63,7 +67,7 @@ struct Config {
     bool CraftInventory    = true;
     bool CraftOpenStash    = true;
     int  TabletTypeFilter  = 0;     // 0=All, 1=Ritual, 2=Breach, 3=Delirium, 4=Expedition, 5=Irradiated, 6=Overseer, 7=Abyss, 8=Temple
-    int  EditProfileIdx    = 0;     // 0..7 active profile edited in Crafter UI
+    int  EditProfileIdx    = 0;     // 0..7 the type last chosen
     int  ActionDelayMs     = 140;
     int  TakeKinds         = WaystoneCrafter::kPickAll; // what Take moves to the inventory (kPick* mask)
     bool TakeCorrupted     = false;
@@ -210,6 +214,8 @@ struct Verdict {
     int         Of      = 0;
 };
 using JudgeFn = std::function<Verdict(const PluginSDK::InventoryItem&, const PluginSDK::ItemMods&)>;
+// The next orb for a tablet, empty for none. `started`: the run has used an orb on it already.
+using PlanFn  = std::function<std::string(const PluginSDK::InventoryItem&, const PluginSDK::ItemMods&, bool started)>;
 
 struct TabletInfo {
     uintptr_t   Address      = 0;
@@ -502,12 +508,16 @@ public:
     void Load(const std::filesystem::path& dir) {
         m_pluginDir = dir;
         m_cfg.Load(dir);
-        m_catalog = LoadTabletModCatalog(dir);
     }
 
     void Save(const std::filesystem::path& dir) const { m_cfg.Save(dir); }
 
-    void Start() {
+    // Stops with `leave` of an orb left, and after `goal` tablets that fit a profile.
+    void Start(int leave, int goal) {
+        m_leave = leave;
+        m_goal  = goal;
+        m_places.clear();
+        m_good.clear();
         m_taking  = false;
         m_running = true;
         m_state = State::Idle;
@@ -521,6 +531,7 @@ public:
 
     // Decides for every tablet of a scan what the reforge cycle would do with it.
     void SetJudge(JudgeFn judge) { m_judge = std::move(judge); }
+    void SetPlan(PlanFn plan) { m_plan = std::move(plan); }
     const std::vector<TabletInfo>& Tablets() const { return m_tablets; }
 
     void SetType(const PluginSDK::Context* ctx, int type) {
@@ -607,6 +618,7 @@ public:
         }
 
         if (m_state == State::ClickTarget) {
+            m_places.insert(m_target);
             m_orbUse.Begin(ctx, m_targetInvId, m_targetX, m_targetY, m_pendingCurrency, m_pendingName);
             if (!WaystoneCrafter::SendClientClick(gameHwnd, m_targetX, m_targetY, false)) {
                 Stop("Stopped: failed to click tablet.");
@@ -637,12 +649,21 @@ public:
         ScanVisible(ctx);
 
         for (const auto& t : m_tablets) {
+            const Place place{ t.InventoryId, t.SlotX, t.SlotY };
+            if (t.TargetHit && t.NextAction.empty() && m_places.count(place) != 0) m_good.insert(place);
+        }
+        if (m_goal > 0 && static_cast<int>(m_good.size()) >= m_goal) {
+            Stop("Done! " + std::to_string(m_good.size()) + " good tablets (" + std::to_string(m_actionsDone) + " clicks).");
+            return;
+        }
+
+        for (const auto& t : m_tablets) {
             if (t.NextAction.empty()) continue;
 
             // Anti-stuck guard: stop cleanly if same tablet doesn't change after 3 consecutive clicks.
             if (t.Address == m_stuckAddr && t.Rarity == m_stuckRarity && t.AffixCount == m_stuckAffixes) {
                 if (++m_stuckSameCount >= 3) {
-                    Stop("Stuck: tablet unchanged after 3 clicks (" + t.NextAction + ") — raise Global Base Delay.");
+                    Stop("Stuck: tablet unchanged after 3 clicks (" + t.NextAction + ") - raise Global Base Delay.");
                     return;
                 }
             } else {
@@ -656,6 +677,12 @@ public:
                 Stop("Out of " + t.NextAction + " (" + std::to_string(m_actionsDone) + " clicks done).");
                 return;
             }
+            const int kind = WaystoneCrafter::CraftOrbIndex(t.NextAction);
+            if (kind >= 0 && m_orbs.Count[kind] <= m_leave) {
+                Stop("Stopped: " + t.NextAction + " reached your limit (" + std::to_string(m_actionsDone) + " clicks done).");
+                return;
+            }
+            m_target          = { t.InventoryId, t.SlotX, t.SlotY };
             m_targetInvId     = t.InventoryId;
             m_currencyInvId   = curr->InventoryId;
             m_pendingCurrency = t.NextAction;
@@ -740,110 +767,10 @@ public:
         }
     }
 
-    void DrawSettings(const PluginSDK::Context* ctx) {
-        if (!IsRunning()) {
-            if (CardUi::PrimaryButton(Hotkeys::Label("Start Tablet Craft", Hotkeys::Get().Tablet).c_str())) Start();
-        } else {
-            if (CardUi::DangerButton(("STOP (" + Hotkeys::StopKeys() + ")").c_str())) Stop("Stopped by button.");
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Rescan##tab") && ctx) {
-            ctx->Inventory.Scan(1);
-            ScanVisible(ctx);
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Save##tab") && !m_pluginDir.empty()) {
-            m_cfg.Save(m_pluginDir);
-            m_status = "Saved Tablet Crafter settings.";
-        }
-        ImGui::SameLine();
-        CardUi::Badge(IsRunning() ? "Running" : "Idle",
-                          IsRunning() ? CardUi::kAccentAmber : CardUi::kMutedText);
-        ImGui::SameLine();
-        ImGui::TextColored(CardUi::kMutedText, "%s", m_status.c_str());
-        ImGui::Dummy(ImVec2(0.f, 3.f));
-
-        static const char* kProfileNames[] = {
-            "Ritual", "Breach", "Delirium", "Expedition", "Irradiated", "Overseer / Boss", "Abyss", "Temple"
-        };
-        auto& prof = m_cfg.ActiveProfile();
-
-        {
-            CardUi::TwoColLayout cols("##TabCraftCols");
-
-            // --- LEFT COLUMN ---
-        if (CardUi::BeginCard("##TabGeneral", "General & Per-Tablet Profile")) {
-            ImGui::Checkbox("Show tablet badges & HIT borders on screen", &m_cfg.ShowOverlay);
-            ImGui::Checkbox("Craft Inventory##tab", &m_cfg.CraftInventory);
-            ImGui::SameLine();
-            ImGui::Checkbox("Craft Open Stash Tab##tab", &m_cfg.CraftOpenStash);
-
-            const char* typeItems[] = { "All Tablets (auto-profile)", "Ritual only", "Breach only", "Delirium only", "Expedition only", "Irradiated only", "Overseer / Boss only", "Abyss only", "Temple only" };
-            CardUi::RowLabel("Craft filter", 115.f);
-            if (ImGui::Combo("##tabType", &m_cfg.TabletTypeFilter, typeItems, 9)) {
-                if (m_cfg.TabletTypeFilter > 0) m_cfg.EditProfileIdx = m_cfg.TabletTypeFilter - 1;
-            }
-            CardUi::RowLabel("Edit profile", 115.f);
-            ImGui::Combo("##tabProf", &m_cfg.EditProfileIdx, kProfileNames, kTabletProfileCount);
-            CardUi::RowLabel("Target mods", 115.f);
-            ImGui::SliderInt("##tabAffixes", &prof.TargetAffixes, 2, 4, "%d mods");
-            CardUi::RowLabel("Click delay", 115.f);
-            ImGui::SliderInt("##tabDelay", &m_cfg.ActionDelayMs, 60, 500, "%d ms");
-        }
-        CardUi::EndCard();
-
-        if (CardUi::BeginCard("##TabCurrency", "Upgrade & Fill Currency (this profile)")) {
-            ImGui::Checkbox("Smart Magic Fishing (Transmute+Aug -> Regal HIT, Alch MISS)", &prof.SmartMagicFishing);
-            ImGui::Checkbox("Orb of Alchemy (Normal & Magic -> Rare)##tab", &prof.UseAlch);
-            ImGui::Checkbox("Transmute + Aug (Normal -> Magic -> 2-mod)##tab", &prof.UseTransmuteAug);
-            ImGui::Checkbox("Regal Orb (Magic -> Rare, if no Alch)##tab", &prof.UseRegal);
-            ImGui::Checkbox("Exalted Orb (fill Rare up to target mods)##tab", &prof.UseExalt);
-        }
-        CardUi::EndCard();
-
-        // --- RIGHT COLUMN ---
-        cols.NextColumn();
-
-        if (CardUi::BeginCard("##TabTargets", "Target Mod Checklist (per tablet profile)")) {
-            ImGui::TextColored(CardUi::kMutedText, "[%s] %d selected / %d loaded from Tablet.json",
-                kProfileNames[std::clamp(m_cfg.EditProfileIdx, 0, kTabletProfileCount - 1)],
-                static_cast<int>(prof.WantedModIds.size()), static_cast<int>(m_catalog.size()));
-            CardUi::RowLabel("Min hits", 105.f);
-            ImGui::SliderInt("##tabMinHits", &prof.MinMatchedTargets, 1, 4, "%d mod(s)");
-            ImGui::Checkbox("Stop crafting a tablet as soon as it hits target mods", &prof.StopOnTargetHit);
-
-            const char* mechItems[] = { "All", "Prefix", "Shared", "Breach", "Delirium", "Ritual", "Expedition", "Abyss", "Boss", "Temple" };
-            ImGui::SetNextItemWidth(110.f);
-            ImGui::Combo("##tabMech", &m_mechFilter, mechItems, 10);
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 72.f);
-            ImGui::InputTextWithHint("##tabSearch", "Filter mods...", m_searchBuf, sizeof(m_searchBuf));
-            ImGui::SameLine();
-            if (ImGui::Button("Clear##tab")) prof.WantedModIds.clear();
-
-            const std::string needle = WaystoneCrafter::ToLowerAscii(m_searchBuf);
-            if (ImGui::BeginChild("##TabletModList", ImVec2(0.f, 175.f), ImGuiChildFlags_Borders)) {
-                for (const auto& m : m_catalog) {
-                    if (m_mechFilter > 0 && m.Mechanic != mechItems[m_mechFilter]) continue;
-                    if (!needle.empty()) {
-                        const std::string hay = WaystoneCrafter::ToLowerAscii(m.Text + " " + m.Mechanic + " " + m.Id);
-                        if (hay.find(needle) == std::string::npos) continue;
-                    }
-                    bool checked = (prof.WantedModIds.find(m.Id) != prof.WantedModIds.end());
-                    std::string lbl = "[" + m.Mechanic + "] " + m.Text + " " + m.RangeStr + "##" + m.Id;
-                    if (ImGui::Checkbox(lbl.c_str(), &checked)) {
-                        if (checked) prof.WantedModIds.insert(m.Id);
-                        else         prof.WantedModIds.erase(m.Id);
-                    }
-                }
-            }
-            ImGui::EndChild();
-        }
-        CardUi::EndCard();
-        }
-
-        // Full-width visible tablets card below
+    // The tablets in reach and what happens to them next.
+    void DrawPreviewCard() {
         if (CardUi::BeginCard("##TabPreviewCard", "Visible Tablets")) {
+            ImGui::Checkbox("Show tablet badges & HIT borders on screen", &m_cfg.ShowOverlay);
             int visible = 0, hits = 0, need = 0;
             for (const auto& t : m_tablets) {
                 if (!t.ForCraft) continue;
@@ -884,6 +811,17 @@ public:
             }
         }
         CardUi::EndCard();
+    }
+
+    // The run with what is open now: the inventory, the open stash tab or both.
+    void DrawReach(const PluginSDK::Context* ctx) {
+        bool bag = m_cfg.CraftInventory, tab = m_cfg.CraftOpenStash;
+        bool changed = ImGui::Checkbox("Inventory##tab", &bag);
+        ImGui::SameLine();
+        changed = ImGui::Checkbox("Open stash tab##tab", &tab) || changed;
+        if (changed) SetCraftFrom(ctx, bag, tab);
+        CardUi::RowLabel("Click delay", 145.f, 220.f);
+        ImGui::SliderInt("##tabDelay", &m_cfg.ActionDelayMs, 60, 500, "%d ms", ImGuiSliderFlags_AlwaysClamp);
     }
 
 private:
@@ -999,51 +937,6 @@ private:
         return nullptr;
     }
 
-    std::string DecideNextAction(const TabletInfo& t, const TabletProfile& pr) const {
-        if (t.IsCorrupted || !t.IsIdentified || t.Rarity >= 3) return "";
-        if (pr.StopOnTargetHit && t.TargetHit) return "";
-
-        if (pr.SmartMagicFishing) {
-            if (t.Rarity == 0) {
-                if (pr.UseTransmuteAug) return "Orb of Transmutation";
-                if (pr.UseAlch) return "Orb of Alchemy";
-                return "";
-            }
-            if (t.Rarity == 1) {
-                if (pr.UseTransmuteAug && t.AffixCount < 2) return "Orb of Augmentation";
-                if (t.MatchedCount > 0) {
-                    if (pr.UseRegal) return "Regal Orb";
-                    if (pr.UseAlch)  return "Orb of Alchemy";
-                    return "";
-                }
-                if (pr.UseAlch)  return "Orb of Alchemy";
-                if (pr.UseRegal) return "Regal Orb";
-                return "";
-            }
-            if (t.AffixCount < pr.TargetAffixes && pr.UseExalt) return "Exalted Orb";
-            return "";
-        }
-
-        if (t.Rarity == 0) {
-            if (pr.UseAlch && FindCurrency("Orb of Alchemy")) return "Orb of Alchemy";
-            if (pr.UseTransmuteAug) return "Orb of Transmutation";
-            if (pr.UseAlch) return "Orb of Alchemy";
-            return "";
-        }
-        if (t.Rarity == 1) {
-            if (pr.UseAlch && FindCurrency("Orb of Alchemy")) return "Orb of Alchemy";
-            if (pr.UseTransmuteAug && t.AffixCount < 2) return "Orb of Augmentation";
-            if (pr.UseRegal) return "Regal Orb";
-            if (pr.UseAlch) return "Orb of Alchemy";
-            return "";
-        }
-        if (t.AffixCount < pr.TargetAffixes) {
-            if (pr.UseExalt) return "Exalted Orb";
-            return "";
-        }
-        return "";
-    }
-
     void ScanVisible(const PluginSDK::Context* ctx) {
         m_tablets.clear();
         m_bagMarks.clear();
@@ -1054,20 +947,6 @@ private:
         m_orbs = {};
         m_stashOpen    = ctx->Game.HasStashTabs() &&
                          ctx->Game.EnumerateStashTabs(PluginSDK::StashDomain::Own).IsOpen();
-
-        // Precompute fast wanted-mod lookups per tablet profile (0..7).
-        std::unordered_set<uint32_t>    wantedHashes[kTabletProfileCount];
-        std::unordered_set<std::string> wantedStatKeys[kTabletProfileCount];
-        for (int pi = 0; pi < kTabletProfileCount; ++pi) {
-            const auto& ids = m_cfg.Profiles[pi].WantedModIds;
-            if (ids.empty()) continue;
-            for (const auto& def : m_catalog) {
-                if (ids.find(def.Id) != ids.end()) {
-                    if (def.Hash32 != 0) wantedHashes[pi].insert(def.Hash32);
-                    if (!def.StatKey.empty()) wantedStatKeys[pi].insert(def.StatKey);
-                }
-            }
-        }
 
         const auto invs = ctx->Inventory.GetAll();
         // Pass 1: currencies and free inventory cells
@@ -1134,28 +1013,18 @@ private:
                 t.IsIdentified = it.IsIdentified;
                 t.IsCorrupted  = it.IsCorrupted;
 
-                const auto& pr = m_cfg.Profiles[t.ProfileIdx];
                 const auto mods = ctx->Inventory.ReadItemMods(it.Address);
                 if (mods.Valid) {
                     t.Rarity       = mods.Rarity;
                     t.IsIdentified = mods.IsIdentified;
                     t.IsCorrupted  = mods.IsCorrupted;
                     t.AffixCount   = static_cast<int>(mods.ExplicitMods.size());
-
-                    if (!pr.WantedModIds.empty()) {
-                        for (const auto& m : mods.ExplicitMods) {
-                            const bool match =
-                                (m.Hash32 != 0 && wantedHashes[t.ProfileIdx].find(m.Hash32) != wantedHashes[t.ProfileIdx].end()) ||
-                                (!m.Id.empty() && pr.WantedModIds.find(m.Id) != pr.WantedModIds.end()) ||
-                                (!m.StatKey.empty() && wantedStatKeys[t.ProfileIdx].find(m.StatKey) != wantedStatKeys[t.ProfileIdx].end());
-                            if (match) ++t.MatchedCount;
-                        }
-                        t.TargetHit = (t.MatchedCount >= pr.MinMatchedTargets);
-                    }
                 }
 
                 if (m_judge) {
                     const Verdict verdict = m_judge(it, mods);
+                    t.MatchedCount = verdict.Matched;
+                    t.TargetHit    = verdict.Fits;
                     if (isStash) t.Reforge = verdict;
                     else if (verdict.Fits || verdict.What == Fate::Keep || verdict.Matched > 0) {
                         m_bagMarks.push_back({ sx, sy, sw, sh, verdict.Fits || verdict.What == Fate::Keep,
@@ -1163,7 +1032,8 @@ private:
                     }
                 }
 
-                t.NextAction = DecideNextAction(t, pr);
+                // A tablet of this run is finished also when its new rarity is not ticked.
+                if (m_plan) t.NextAction = m_plan(it, mods, m_running && m_places.count({ inv.InventoryId, it.SlotX, it.SlotY }) != 0);
                 const int toCraft = t.NextAction.empty() ? 0 : 1;
                 if (isBag) m_allBagToCraft += toCraft;
                 if (!typeMatches) continue;
@@ -1186,7 +1056,6 @@ private:
 
     Config                                m_cfg;
     std::filesystem::path                 m_pluginDir;
-    std::vector<ModDef>                   m_catalog;
     bool                                  m_running = false;
     bool                                  m_taking  = false;
     State                                 m_state   = State::Idle;
@@ -1214,6 +1083,11 @@ private:
     int                                   m_takeNoMove   = 0;  // takes in a row that did not reach the bag
     std::unordered_set<uintptr_t>         m_takenAddrs;
     JudgeFn                               m_judge;
+    PlanFn                                m_plan;
+    using Place = std::tuple<int, int, int>;                   // inventory, column, row
+    std::set<Place>                       m_places, m_good;    // of this run: used an orb on, fit a profile now
+    Place                                 m_target{};
+    int                                   m_leave = 0, m_goal = 0;
     bool                                  m_pickSetsOn = false; // Take works through m_pickSets
     std::map<std::pair<int, int>, int>    m_pickSets;
 
@@ -1222,8 +1096,6 @@ private:
     int                                   m_stuckRarity = -1;
     int                                   m_stuckAffixes = -1;
     int                                   m_stuckSameCount = 0;
-    int                                   m_mechFilter  = 0;
-    char                                  m_searchBuf[64] = "";
     std::string                           m_status = "Idle";
     std::vector<TabletInfo>               m_tablets;
     std::vector<BagMark>                  m_bagMarks;

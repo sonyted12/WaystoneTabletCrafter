@@ -12,9 +12,10 @@ A POE2Fixer plugin (Plugin SDK v6) that crafts waystones and precursor tablets w
 
 **Tablet Crafter**
 
-- One profile per tablet type (Ritual, Breach, Delirium, Expedition, Irradiated, Overseer, Abyss, Temple).
-- Target mod checklist, with HIT borders on matching tablets.
-- Transmutation, Augmentation, Alchemy, Regal and Exalted steps, each switchable per profile.
+- Saved profiles for each tablet type (Ritual, Breach, Delirium, Expedition, Irradiated, Overseer, Abyss, Temple), shared with the Tablet Reforger: the mods, how many must match, must-have mods and minimum rolls. Matching tablets get a HIT border.
+- Transmutation, Augmentation, Alchemy, Regal and Exalted steps, each switchable. It stops with a tablet as soon as it fits a ticked profile, and uses no more orbs on one that can no longer fit.
+- Whole stash tab, in batches (POE2Fixer 366 or newer): takes tablets from the Fragment tab's Tablets page, lets Doryani identify them, crafts them with orbs from a stash tab or your inventory, and puts the good ones and the misses into the tabs you choose. Tablets in your inventory at the start stay there. Doryani has to be in view, and the game in English, if you tick Identify.
+- What is open now: crafts the tablets in the open stash tab or your inventory where they are.
 - Take: moves matching tablets from the open stash tab until your inventory is full, by kind, by tablet type, or only the ones that hit your target mods.
 
 **Tablet Reforger** (POE2Fixer 366 or newer)

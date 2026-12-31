@@ -1,6 +1,6 @@
 // Waystone & Tablet Crafter (POEFixer SDK v6)
 //   - Waystone Crafter: crafting, Map Picker and Stash Tab Sorter
-//   - Tablet Crafter: per-tablet-type profiles with a target mod checklist
+//   - Tablet Crafter: crafts tablets until they fit a saved profile, also through a whole stash tab
 //   - Tablet Reforger: keep profiles, and the reforge cycle at the Forgemaster's Bench
 //   - Hotkeys and the stash bar start and stop them
 
@@ -137,9 +137,15 @@ public:
         m_waystone.Load(DirectoryPath());
         m_tablet.Load(DirectoryPath());
         m_reforger.Load(DirectoryPath());
+        m_reforger.ImportChecklists(m_tablet.Settings());
         m_reforger.Enable(ctx());
         m_tablet.SetJudge([this](const PluginSDK::InventoryItem& item, const PluginSDK::ItemMods& mods) {
-            return m_s.EnableTabletReforger ? m_reforger.Judge(item, mods) : TabletCrafter::Verdict{};
+            auto verdict = m_reforger.Judge(item, mods);
+            if (!m_s.EnableTabletReforger) verdict.What = TabletCrafter::Fate::None;
+            return verdict;
+        });
+        m_tablet.SetPlan([this](const PluginSDK::InventoryItem& item, const PluginSDK::ItemMods& mods, bool started) {
+            return m_reforger.CraftPlan(item, mods, started);
         });
         ctx()->Log.Info("WaystoneTabletCrafter enabled");
     }
@@ -170,7 +176,7 @@ public:
                 ImGui::EndTabItem();
             }
             if (m_s.EnableTabletCrafter && ImGui::BeginTabItem("Tablet Crafter")) {
-                m_tablet.DrawSettings(ctx());
+                DrawTabletCrafter();
                 ImGui::EndTabItem();
             }
             if (UsesReforger() && ImGui::BeginTabItem("Tablet Reforger")) {
@@ -231,6 +237,31 @@ public:
     }
 
 private:
+    void DrawTabletCrafter() {
+        const int before = m_tablet.Settings().TabletTypeFilter;
+        int type = before;
+        const auto action = m_reforger.DrawCraftSettings(ctx(), m_tablet, type, Hotkeys::Get().Tablet);
+        if (type != before) m_tablet.SetType(ctx(), type);
+        if (action == TabletReforger::Reforger::CraftAction::Stop) {
+            StopAll("Stopped by button.");
+            m_reforger.Stop();
+        } else if (action == TabletReforger::Reforger::CraftAction::Start) {
+            StopAll("Stopped: the tablet crafting starts.");
+            // The cycle of the whole stash tab waits for the game window itself.
+            if (m_reforger.Settings().Craft.Whole) StartTabletCraft();
+            else                                   RequestStart(Start::Tablet);
+        }
+    }
+
+    void StartTabletCraft() {
+        const auto& craft = m_reforger.Settings().Craft;
+        const int type = m_tablet.Settings().TabletTypeFilter;
+        const std::string problem = m_reforger.CraftProblem(type);
+        if (!problem.empty()) m_tablet.SetStatus("Not started. " + problem);
+        else if (craft.Whole) m_reforger.StartCraft(ctx(), type);
+        else                  m_tablet.Start(craft.LeaveOrbs, craft.StopAfter);
+    }
+
     // The host can hand over a different ImGui context for the menu and the overlay.
     void BindImGui() const {
         if (ctx()->ImGuiContext) {
@@ -304,7 +335,7 @@ private:
         case Start::Pick:       m_waystone.StartPick(); break;
         case Start::Craft:      m_waystone.Start();     break;
         case Start::Sort:       m_waystone.StartSort(); break;
-        case Start::Tablet:     m_tablet.Start();       break;
+        case Start::Tablet:     StartTabletCraft();     break;
         case Start::TabletTake: m_tablet.StartTake();   break;
         case Start::ReforgePick: m_tablet.StartPickReforge(ctx()); break;
         case Start::Reforge:    m_reforger.Start(ctx(), m_tablet.Settings().TabletTypeFilter); break;
@@ -316,6 +347,7 @@ private:
         StashBar::Source src{ m_waystone, m_tablet, {}, {} };
         if (m_s.EnableWaystoneCrafter) src.MapInfo    = m_waystone.GetBarInfo();
         if (m_s.EnableTabletCrafter)   src.TabletInfo = m_tablet.GetBarInfo();
+        src.Profiles = &m_reforger;
         if (UsesReforger())            src.Reforger   = &m_reforger;
         const auto mode = m_bar.ChooseMode(src);
         if (mode == StashBar::Mode::Hidden) {

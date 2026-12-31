@@ -4,6 +4,9 @@
 // crafts the results of a bench pass and reforges the ones that fit no profile again. The cycle calls the
 // crafting through these hooks; LoopCrafter.h has it.
 
+#include "InventoryContents.h"
+#include "TabletScanner.h"
+
 #include <plugin_sdk/PluginSDK.h>
 
 #include <Windows.h>
@@ -50,6 +53,12 @@ struct LoopOptions {
     std::function<CraftStep(const PluginSDK::Context*, HWND window)> tick;
     std::function<std::string()>                                     doing;    // for the status line
     std::function<void()>                                            cancel;   // lets go of the mouse, Shift and Ctrl
+
+    // The Tablet Crafter's run: no bench. The bag is filled from the stash, crafted and put away, over and over.
+    bool craftOnly = false;
+    bool identify  = false;       // also takes unidentified tablets, for Doryani
+    std::string missesTab;        // for the ones that can no longer fit a profile; empty: back to the Tablets page
+    std::function<bool(const ReforgeItem&, const TabletHelper::ParsedTablet&)> needsOrb;   // of an identified tablet
 };
 
 struct LoopTotals {
