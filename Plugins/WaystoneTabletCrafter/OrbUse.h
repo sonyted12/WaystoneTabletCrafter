@@ -73,7 +73,7 @@ public:
         if (m_phase == Phase::PutBack) {
             if (seen.Ready && seen.Found) {
                 CraftLog::Line("  put back");
-                if (++m_lifts >= 3) return Fail("the game keeps missing the click on " + m_orb + ". Raise the Global Base Delay");
+                if (++m_lifts >= 3) return Fail("the game keeps missing the click on " + m_orb + ". Raise the Global Base Delay", true);
                 return Result::Retry;
             }
             return waited > kTimeoutMs ? Fail(m_item + " is on the mouse, put it back") : Result::Wait;
@@ -94,7 +94,7 @@ public:
         }
         if (waited <= kTimeoutMs) return Result::Wait;
         if (!seen.Ready || !seen.Found || seen.Signature == 0) return Fail("cannot read " + m_item);
-        if (m_clicks >= 3) return Fail(m_orb + " does not change " + m_item);
+        if (m_clicks >= 3) return Fail(m_orb + " does not change " + m_item, true);
         // Either the orb is still on the mouse, and this click uses it, or this click picks the item up.
         ++m_clicks;
         CraftLog::Line("  nothing changed, clicking again");
@@ -102,6 +102,8 @@ public:
     }
 
     const std::string& Error() const { return m_error; }
+    // After Failed: the item lies in its place, and the orb did nothing to it.
+    bool NoEffect() const { return m_noEffect; }
 
 private:
     enum class Phase { Check, PutBack };
@@ -121,8 +123,9 @@ private:
         return Result::Wait;
     }
 
-    Result Fail(const std::string& why) {
-        m_error = why;
+    Result Fail(const std::string& why, bool noEffect = false) {
+        m_error    = why;
+        m_noEffect = noEffect;
         return Result::Failed;
     }
 
@@ -166,6 +169,7 @@ private:
     int         m_inventoryId = 0;
     float       m_x = 0.f, m_y = 0.f;
     std::string m_orb, m_item, m_error;
+    bool        m_noEffect  = false;
     Phase       m_phase     = Phase::Check;
     int         m_clicks    = 0;
     int         m_lifts     = 0;   // pick-ups in a row

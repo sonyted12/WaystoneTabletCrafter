@@ -57,6 +57,7 @@ struct Source {
     WaystoneCrafter::BarInfo  MapInfo;
     TabletCrafter::BarInfo    TabletInfo;
     TabletReforger::Reforger* Reforger = nullptr;   // null: switched off
+    TabletReforger::Reforger* Profiles = nullptr;   // the same, always there: the tablet crafter's settings
 
     bool HasMaps() const    { return MapInfo.StashOpen && MapInfo.StashMaps > 0; }
     bool HasTablets() const { return TabletInfo.StashOpen && TabletInfo.AllTablets > 0; }
@@ -246,17 +247,25 @@ private:
 
     // The Craft button and what it works on. A currency tab has nothing to craft in it, so it offers
     // the inventory alone.
+    // `batches`: the tablet crafter's settings, where the whole stash tab can be chosen instead.
     template <class CrafterT, class InfoT>
     static bool CraftButton(const PluginSDK::Context* ctx, CrafterT& crafter, const InfoT& info,
-                            bool currencyTab, bool& changed) {
+                            bool currencyTab, bool& changed, TabletReforger::Reforger* batches = nullptr, int type = 0) {
         char label[64];
-        ImGui::BeginDisabled(info.ToCraft == 0);
-        std::snprintf(label, sizeof(label), "Craft %d###craft", info.ToCraft);
+        const bool whole = batches && batches->Settings().Craft.Whole;
+        ImGui::BeginDisabled(whole ? !batches->CraftProblem(type).empty() : info.ToCraft == 0);
+        if (whole) std::snprintf(label, sizeof(label), "Craft all###craft");
+        else       std::snprintf(label, sizeof(label), "Craft %d###craft", info.ToCraft);
         const bool clicked = CardUi::PrimaryButton(label);
         ImGui::EndDisabled();
+        if (whole && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            const std::string problem = batches->CraftProblem(type);
+            ImGui::SetTooltip("%s", problem.empty() ? "Takes the tablets of the Tablets page in batches, crafts them and puts them away."
+                                                    : problem.c_str());
+        }
 
-        const bool bag   = crafter.Settings().CraftInventory;
-        const bool stash = crafter.Settings().CraftOpenStash;
+        const bool bag   = !whole && crafter.Settings().CraftInventory;
+        const bool stash = !whole && crafter.Settings().CraftOpenStash;
         ImGui::SameLine();
         ImGui::AlignTextToFramePadding();
         ImGui::TextColored(CardUi::kMutedText, "from");
@@ -264,6 +273,7 @@ private:
         std::snprintf(label, sizeof(label), "Inventory %d###bag", info.BagToCraft);
         if (Chip(label, bag)) {
             crafter.SetCraftFrom(ctx, !bag, stash);
+            if (batches) batches->Settings().Craft.Whole = false;
             changed = true;
         }
         if (!currencyTab) {
@@ -271,6 +281,14 @@ private:
             std::snprintf(label, sizeof(label), "Stash tab %d###stash", info.StashToCraft);
             if (Chip(label, stash)) {
                 crafter.SetCraftFrom(ctx, bag, !stash);
+                if (batches) batches->Settings().Craft.Whole = false;
+                changed = true;
+            }
+        }
+        if (batches) {
+            ImGui::SameLine();
+            if (Chip("Whole stash tab###whole", whole) && !whole) {
+                batches->Settings().Craft.Whole = true;
                 changed = true;
             }
         }
@@ -328,7 +346,7 @@ private:
         int  step  = 0;
         DrawSwitch(src, changed);
         if (tablets) {
-            craft = CraftButton(ctx, src.Tablets, src.TabletInfo, true, changed);
+            craft = CraftButton(ctx, src.Tablets, src.TabletInfo, true, changed, src.Profiles, TabletType(src.Tablets));
             step  = TypeSelector(TabletType(src.Tablets));
         } else {
             craft = CraftButton(ctx, src.Maps, src.MapInfo, true, changed);
@@ -425,7 +443,7 @@ private:
             if (m_cfg.Reforge) return DrawReforge(ctx, src, changed);
         }
         Action action = Action::None;
-        if (CraftButton(ctx, crafter, info, false, changed)) action = Action::Craft;
+        if (CraftButton(ctx, crafter, info, false, changed, src.Profiles, TabletType(crafter))) action = Action::Craft;
         if (TakeButton(info.ToTake)) action = Action::Take;
         const int type = TabletType(crafter);
         const int step = TypeSelector(type);
@@ -524,6 +542,13 @@ private:
             ImGui::TextColored(CardUi::kMutedText, "%d without a profile", info.NoProfile);
         }
         InventoryText(info.BagFree);
+        if (info.BagKeep + info.BagPartly > 0) {
+            ImGui::TextColored(CardUi::kMutedText, "Inventory:");
+            ImGui::SameLine();
+            ImGui::TextColored(CardUi::kAccentGreen, "%d keep", info.BagKeep);
+            ImGui::SameLine();
+            ImGui::TextColored(CardUi::kAccentAmber, "%d with some of your mods", info.BagPartly);
+        }
         if (!ready) {
             ImGui::TextColored(CardUi::kAccentAmber, cfg.RarityMask() == 0
                 ? "Choose Magic or Rare." : "No keep profile yet: add one in the plugin's Tablet Reforger tab.");

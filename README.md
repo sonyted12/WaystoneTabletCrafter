@@ -12,15 +12,19 @@ A POE2Fixer plugin (Plugin SDK v6) that crafts waystones and precursor tablets w
 
 **Tablet Crafter**
 
-- One profile per tablet type (Ritual, Breach, Delirium, Expedition, Irradiated, Overseer, Abyss, Temple).
-- Target mod checklist, with HIT borders on matching tablets.
-- Transmutation, Augmentation, Alchemy, Regal and Exalted steps, each switchable per profile.
+- Saved profiles for each tablet type (Ritual, Breach, Delirium, Expedition, Irradiated, Overseer, Abyss, Temple), shared with the Tablet Reforger: the mods, how many must match, must-have mods and minimum rolls. Matching tablets get a HIT border.
+- Transmutation, Augmentation, Alchemy, Regal and Exalted steps, each switchable. It stops with a tablet as soon as it fits a ticked profile, and uses no more orbs on one that can no longer fit.
+- Whole stash tab, in batches (POE2Fixer 366 or newer): takes tablets from the Fragment tab's Tablets page, lets Doryani identify them, crafts them with orbs from a stash tab or your inventory, and puts the good ones and the misses into the tabs you choose. Tablets in your inventory at the start stay there. Doryani has to be in view, and the game in English, if you tick Identify.
+- What is open now: crafts the tablets in the open stash tab or your inventory where they are.
 - Take: moves matching tablets from the open stash tab until your inventory is full, by kind, by tablet type, or only the ones that hit your target mods.
 
 **Tablet Reforger** (POE2Fixer 366 or newer)
 
 - Saved keep profiles for each tablet type: the mods to keep, how many must match, must-have mods and minimum rolls.
 - One press takes the tablets that fit no profile out of the stash, reforges them in threes at the Forgemaster's Bench and puts the results back. Stand in your hideout with both in view.
+- Tablets in your inventory stay there and are never reforged. Good results stay in the inventory as well, marked KEEP. A yellow 1/2 marks a tablet with some of your mods.
+- Put results in: a stash tab of your choice for the new tablets, or only the good ones when the loop below is on.
+- Optional loop: Doryani identifies the results, Regal and Exalted Orbs from a stash tab or your inventory try to finish the ones that can still fit a profile, and the rest is reforged again until the stash has no sets left. Doryani has to be in view, and the game in English.
 - Corrupted, sanctified, unidentified and unique tablets are left alone, and so are tablet types without a profile.
 - Reforging cannot be undone. The settings tab lists what would happen to each tablet in the open stash tab.
 

@@ -1,6 +1,9 @@
 #pragma once
 #include "ReforgePlan.h"
 
+#include <algorithm>
+#include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -66,6 +69,31 @@ inline bool SameBagContents(const std::map<uintptr_t, ReforgeItem>& a,
     return unmatched.empty();
 }
 
+// The one item `bag` has more than `before`. Several unidentified results look the same, so the new one is told
+// by its place: the only one where nothing lay before. When the places do not tell (a rescan can move them),
+// it is the one left over after matching the properties. nullopt: more changed than one new item.
+inline std::optional<uintptr_t> NewBagItem(const std::map<uintptr_t, ReforgeItem>& bag,
+                                           const std::map<uintptr_t, ReforgeItem>& before) {
+    auto left = bag;
+    for (const auto& [address, item] : before) {
+        (void)address;
+        const auto same = std::find_if(left.begin(), left.end(),
+            [&](const auto& entry) { return SameTabletProperties(entry.second, item); });
+        if (same == left.end()) return std::nullopt;
+        left.erase(same);
+    }
+    if (left.size() != 1) return std::nullopt;
+    std::optional<uintptr_t> placed;
+    int places = 0;
+    for (const auto& [address, item] : bag) {
+        if (std::any_of(before.begin(), before.end(),
+                [&](const auto& entry) { return entry.second.x == item.x && entry.second.y == item.y; })) continue;
+        ++places;
+        if (SameTabletProperties(item, left.begin()->second)) placed = address;
+    }
+    return places == 1 && placed ? placed : left.begin()->first;
+}
+
 // The tablets one cycle never uses as a reforge input, recognized by Fingerprint wherever they lie:
 // the ones found Sanctified by any source (the bag's own reading may not show the marker the tooltip
 // or the copied item text showed) and the results the cycle produced (a result the game returned
@@ -77,8 +105,13 @@ public:
     bool AddResult(const ReforgeItem& item) { return Add(results_, item); }
     bool IsSanctified(const ReforgeItem& item) const { return Has(sanctified_, item); }
     bool IsResult(const ReforgeItem& item) const { return Has(results_, item); }
-    bool Excluded(const ReforgeItem& item) const { return IsSanctified(item) || IsResult(item); }
-    void Clear() { sanctified_.clear(); results_.clear(); }
+    // Waystone & Tablet Crafter: the tablets that were in the bag at Start. They stay there.
+    void AddHeld(const ReforgeItem& item) { if (!Add(held_, item)) heldUnread_.push_back(item.address); }
+    bool IsHeld(const ReforgeItem& item) const {
+        return Has(held_, item) || std::find(heldUnread_.begin(), heldUnread_.end(), item.address) != heldUnread_.end();
+    }
+    bool Excluded(const ReforgeItem& item) const { return IsSanctified(item) || IsResult(item) || Has(held_, item); }
+    void Clear() { sanctified_.clear(); results_.clear(); held_.clear(); heldUnread_.clear(); }
     size_t SanctifiedCount() const { return sanctified_.size(); }
     size_t ResultCount() const { return results_.size(); }
 
@@ -93,7 +126,8 @@ private:
         const std::string print = Fingerprint(item);
         return !print.empty() && std::find(set.begin(), set.end(), print) != set.end();
     }
-    std::vector<std::string> sanctified_, results_;
+    std::vector<std::string> sanctified_, results_, held_;
+    std::vector<uintptr_t> heldUnread_;   // no mods were read, so only the address tells them
 };
 
 // The reading can tell `item` from every tablet like it: no tablet of the reading with the same

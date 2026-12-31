@@ -189,6 +189,18 @@ inline bool MentionsTabletNormalized(std::string_view normalized) { return Conta
 // substring: "Selten" (Rare) is inside "Seltenheit" (Rarity), "稀有" inside "稀有度". A line that is the
 // other rarity's line in some language never counts (tests/GameTextTests.cpp proves none is both).
 inline bool CopiedTextHasRarityLine(std::string_view text, int rarity) {
+    if (rarity == 0) {
+        // Waystone & Tablet Crafter: the lists have no line for Normal, so it is any item text without one of
+        // the two others.
+        for (size_t start = 0; start <= text.size();) {
+            size_t end = text.find('\n', start);
+            if (end == std::string_view::npos) end = text.size();
+            const std::string line = Normalize(text.substr(start, end - start));
+            if (EqualsAny(line, Words().magicRarityLines) || EqualsAny(line, Words().rareRarityLines)) return false;
+            start = end + 1;
+        }
+        return !text.empty();
+    }
     if (rarity != 1 && rarity != 2) return false;
     const auto& wanted = rarity == 1 ? Words().magicRarityLines : Words().rareRarityLines;
     const auto& other = rarity == 1 ? Words().rareRarityLines : Words().magicRarityLines;
