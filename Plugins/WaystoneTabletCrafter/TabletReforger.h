@@ -305,7 +305,12 @@ public:
     Config& Settings() { return m_cfg; }
 
     bool Busy() const { return m_cycle.Busy() || m_cycle.StashCycleActive(); }
-    std::string Status() const { return TabletReforgeText::Render(m_cycle.Status(), TabletReforgeText::EnglishText); }
+    std::string Status() const {
+        auto text = TabletReforgeText::Render(m_cycle.Status(), TabletReforgeText::EnglishText);
+        if (const auto pages = Busy() ? std::string() : m_cycle.SkippedPages(); !pages.empty())
+            text += " Skipped, could not be read: page " + pages + " (see config/craft_log.txt).";
+        return text;
+    }
 
     // The next orb for one identified tablet.
     Orb NextOrbFor(const PluginSDK::InventoryItem& item, const PluginSDK::ItemMods& mods, const OrbRules& rules) const {

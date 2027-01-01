@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.1
+
+- Fixed: the whole-stash run and the Tablet Reforger no longer stop at a page of the Tablets tab with "Waiting for POEFixer to expose the active stash page grid...". One unusual item, or a tablet the game shows without a number, no longer blocks the page: the other tablets on it are used.
+- A page that cannot be read at all is skipped after a few seconds, and the run goes on with the next one. The message at the end names the skipped pages, and `config/craft_log.txt` says what did not match.
+
 ## 1.4.0
 
 - Tablet Crafter, new: it uses the same saved profiles as the Tablet Reforger, several for each tablet type, with must-have mods and minimum rolls. A tablet is done as soon as it fits one ticked profile. A type without a ticked profile is not crafted.
