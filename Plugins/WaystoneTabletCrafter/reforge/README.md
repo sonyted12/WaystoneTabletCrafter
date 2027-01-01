@@ -10,6 +10,7 @@ Changes for Waystone & Tablet Crafter (December 2026):
 - `LoopHooks.h` is new, and `TabletReforgeController.h` has the optional loop: identify the results at Doryani, craft them, keep the ones that fit and reforge the others again.
 - `LoopHooks.h`, `TabletReforgeController.h`: a run without the bench for the Tablet Crafter (`craftOnly`): fill the inventory from the stash, identify, craft, put away, repeat. It knows its tablets by their place in the inventory.
 - `GameText.h`: the copied text of a normal tablet counts as checked when it has no magic or rare line.
+- `TabletStashDiscovery.h`, `TabletReforgeController.h`: a stash page that does not match exactly is used when its cells nearly agree, or else skipped, and the reason is written to the log.
 - `StatusText.h`: `EnglishText` is inline.
 - `lang_en.generated.h`: texts for the changes above.
 - `TabletReforge.cpp` and `SettingsFile.h` are left out. `../TabletReforger.h` takes their place.

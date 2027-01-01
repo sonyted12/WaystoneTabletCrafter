@@ -20,13 +20,16 @@
 #include "StatusText.h"
 #include "LoopHooks.h"
 #include <Windows.h>
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <optional>
+#include <set>
 #include <unordered_set>
 #include <utility>
 
@@ -131,6 +134,12 @@ class TabletReforgeController {
     bool pageWalked_ = false, pageMatchFailed_ = false;
     int pageTriedFresh_ = -1;
     static constexpr int kPageSettleMs = 100;
+    // Since when AwaitPage cannot match the shown page ({}: it has not failed). One odd item or one unreadable
+    // tablet must not end the run: after kPageLenientMs the page is used when its cells nearly agree
+    // (lenientPages_, for the whole run), after kPageSkipMs it is passed over, sooner when no tablet is drawn.
+    Clock::time_point pageFailedSince_{};
+    static constexpr int kPageLenientMs = 2000, kPageSkipMs = 6000, kPageSkipEmptyMs = 3000;
+    std::set<std::pair<size_t, size_t>> lenientPages_, skippedPages_;   // category, page
     // The host's full scan measures every inventory shown: the only one that measures a page whose inventory
     // is not known yet.
     static constexpr int kFullScanId = -1;
@@ -2214,6 +2223,7 @@ class TabletReforgeController {
         pageClickDoneAt_ = {};
         pageWalked_ = pageMatchFailed_ = false;
         pageTriedFresh_ = -1;
+        pageFailedSince_ = {};
         stashPageInventorySnapshot_.reset();
         // A page read empty is confirmed again under a new binding. An address is skipped only while the page
         // stays bound, when a reading from before the withdrawal can still list the tablet: the next binding
@@ -2274,6 +2284,67 @@ class TabletReforgeController {
         RestartStashNavigation(now);
         status_ = Msg::TrF("status_hover_again");
     }
+    std::pair<size_t, size_t> PageKey() const { return {stashCategory_, stashPage_}; }
+    // AwaitPage could not match the page on this scan.
+    void PageUnmatched(const PluginSDK::Context* c, Clock::time_point now, Msg::Line status) {
+        status_ = std::move(status);
+        if (pageFailedSince_ == Clock::time_point{}) { pageFailedSince_ = now; return; }
+        if (now - pageFailedSince_ < std::chrono::milliseconds(kPageLenientMs)) return;
+        if (lenientPages_.insert(PageKey()).second) LogUnmatchedPage(c);
+    }
+    bool SkipUnmatchedPage(const PluginSDK::Context* c, Clock::time_point now) {
+        if (pageFailedSince_ == Clock::time_point{} || !stashTargets_) return false;
+        const bool drawn = !stashTargets_->occupiedSlots.empty();
+        if (now - pageFailedSince_ < std::chrono::milliseconds(drawn ? kPageSkipMs : kPageSkipEmptyMs)) return false;
+        CraftLog::Line("cycle: page %d %s", static_cast<int>(stashPage_ + 1),
+                       drawn ? "is skipped, it could not be read" : "shows no tablet, going on");
+        if (drawn) skippedPages_.insert(PageKey());
+        AdvanceStashPage(c);
+        return true;
+    }
+    // What the game draws and what the host lists, for finding out why the page does not match.
+    void LogUnmatchedPage(const PluginSDK::Context* c) {
+        const auto cells = [](const std::set<std::pair<int, int>>& list) {
+            std::string text;
+            for (const auto& [x, y] : list) {
+                if (text.size() > 150) { text += " ..."; break; }
+                text += " " + std::to_string(x) + "," + std::to_string(y);
+            }
+            return text.empty() ? std::string(" none") : text;
+        };
+        const auto& category = stashCategories_[stashCategory_];
+        const auto drawn = TabletStashUiSlots(*stashTargets_);
+        CraftLog::Line("cycle: page %d (%s) does not match: %d tablets drawn, grid at %.0f,%.0f, cell %.1f",
+                       static_cast<int>(stashPage_ + 1), category.c_str(), static_cast<int>(drawn.size()),
+                       stashTargets_->grid.x, stashTargets_->grid.y, stashTargets_->cellSize);
+        int pages = 0, measured = 0;
+        for (const auto& inventory : c->Inventory.GetAll()) {
+            if (inventory.TotalBoxesX != 12 || inventory.TotalBoxesY != 8) continue;
+            ++pages;
+            if (!inventory.Grid.Valid || ++measured > 4) continue;
+            std::set<std::pair<int, int>> listed, onlyDrawn, onlyListed;
+            const PluginSDK::InventoryItem* odd = nullptr;
+            for (const auto& item : inventory.Items) {
+                listed.emplace(item.SlotX, item.SlotY);
+                if (!odd && (!LooksLikeTablet(item.Path, item.BaseTypeName) || item.Width != 1 || item.Height != 1 ||
+                             ClassifyFromText(item.Path, item.BaseTypeName) != category))
+                    odd = &item;
+            }
+            std::set_difference(drawn.begin(), drawn.end(), listed.begin(), listed.end(),
+                                std::inserter(onlyDrawn, onlyDrawn.end()));
+            std::set_difference(listed.begin(), listed.end(), drawn.begin(), drawn.end(),
+                                std::inserter(onlyListed, onlyListed.end()));
+            CraftLog::Line("cycle:   inventory %d, %d items, grid at %.0f,%.0f, cell %.1f", inventory.InventoryId,
+                           static_cast<int>(inventory.Items.size()), inventory.Grid.GridScreenX,
+                           inventory.Grid.GridScreenY, inventory.Grid.CellSize);
+            CraftLog::Line("cycle:   only drawn:%s", cells(onlyDrawn).c_str());
+            CraftLog::Line("cycle:   only listed:%s", cells(onlyListed).c_str());
+            if (odd)
+                CraftLog::Line("cycle:   other item at %d,%d, %dx%d: %s (%s)", odd->SlotX, odd->SlotY, odd->Width,
+                               odd->Height, odd->BaseTypeName.c_str(), odd->Path.c_str());
+        }
+        CraftLog::Line("cycle:   %d stash pages known, %d with a grid", pages, measured);
+    }
     // The bound page as it reads now: its own inventory only, judged by pageSight_, never by its cells alone.
     TabletStashPageMatch ReadBoundPage(const PluginSDK::Context* c, const std::string& category) {
         if (stashInventoryId_ <= 0 || !stashTargets_) return {};
@@ -2282,7 +2353,8 @@ class TabletReforgeController {
         pageLoss_.Observe(answered, Clock::now());
         if (!answered) return {};
         const auto view = pageSight_.Observe(reading.ScanStamp, StashPageGridShown(*stashTargets_, reading.Value));
-        return MatchBoundStashPage(*stashTargets_, reading.Value, category, view == TabletReforgeGuards::PageView::Shown);
+        return MatchBoundStashPage(*stashTargets_, reading.Value, category, view == TabletReforgeGuards::PageView::Shown,
+                                   lenientPages_.contains(PageKey()));
     }
     // A step waits for the bound page and the host has it no more (CycleGuards.h BoundPageLoss): the page is
     // selected and bound again, and the tablet is hovered and checked again, before any click on a cell.
@@ -3101,6 +3173,7 @@ class TabletReforgeController {
             stashActionAt_ = ShiftedForPause(stashActionAt_, paused);
             clipboardDeadline_ = ShiftedForPause(clipboardDeadline_, paused);
             stashMatchFailedAt_ = ShiftedForPause(stashMatchFailedAt_, paused);
+            pageFailedSince_ = ShiftedForPause(pageFailedSince_, paused);
             cursorProofBegan_ = ShiftedForPause(cursorProofBegan_, paused);
             cursorProofDeadline_ = ShiftedForPause(cursorProofDeadline_, paused);
             OnStashResume(tickNow);
@@ -3467,26 +3540,28 @@ class TabletReforgeController {
                 }
             }
             if (!pageWalked_ || !stashTargets_) return;
+            if (!walked && SkipUnmatchedPage(c, now)) return;
             // One attempt per new scan (the page's own reading must be that scan's), and after a new walk.
             if (!walked && pageTriedFresh_ == pageBindScans_.Fresh()) return;
             pageTriedFresh_ = pageBindScans_.Fresh();
             pageMatchFailed_ = true;
             const auto& category = stashCategories_[stashCategory_];
-            const auto match = MatchVisibleStashPage(*stashTargets_, c->Inventory.GetAll(), category);
+            const bool lenient = lenientPages_.contains(PageKey());
+            const auto match = MatchVisibleStashPage(*stashTargets_, c->Inventory.GetAll(), category, lenient);
             if (match.state != TabletStashPageMatchState::Matched && match.state != TabletStashPageMatchState::Empty) {
-                status_ = match.state == TabletStashPageMatchState::Ambiguous
-                    ? Msg::TrF("status_wait_page_ambiguous") : Msg::TrF("status_wait_page_grid");
+                PageUnmatched(c, now, match.state == TabletStashPageMatchState::Ambiguous
+                    ? Msg::TrF("status_wait_page_ambiguous") : Msg::TrF("status_wait_page_grid"));
                 return;
             }
             const auto page = c->Inventory.ReadSnapshot(match.inventory.InventoryId);
             if (!page.Ready || page.AreaChangeCounter != area_ || !StashPageGridShown(*stashTargets_, page.Value) ||
                 !pageBindScans_.BegunAfterMark(page.ScanStamp)) {
-                status_ = Msg::TrF("status_wait_page_grid");
+                PageUnmatched(c, now, Msg::TrF("status_wait_page_grid"));
                 return;
             }
-            const auto bound = MatchBoundStashPage(*stashTargets_, page.Value, category, true);
+            const auto bound = MatchBoundStashPage(*stashTargets_, page.Value, category, true, lenient);
             if (bound.state != TabletStashPageMatchState::Matched && bound.state != TabletStashPageMatchState::Empty) {
-                status_ = Msg::TrF("status_wait_page_grid");
+                PageUnmatched(c, now, Msg::TrF("status_wait_page_grid"));
                 return;
             }
             stashInventoryId_ = page.Value.InventoryId;
@@ -4118,6 +4193,16 @@ public:
     }
     // Draw it with Msg::Render(Status(), PluginSDK::I18n::Tr).
     const Msg::Line& Status() const { return status_; }
+    // The pages with tablets that this run passed over because they could not be read: "4" or "4, 5".
+    std::string SkippedPages() const {
+        std::string text;
+        for (const auto& [category, page] : skippedPages_) {
+            text += text.empty() ? "" : ", ";
+            if (stashCategories_.size() > 1) text += stashCategories_[category] + " ";
+            text += std::to_string(page + 1);
+        }
+        return text;
+    }
     const LoopTotals& Totals() const { return totals_; }
     // The SDK call a refused Start found missing (nullptr: none), for the plugin's log line.
     const char* MissingHostCapability() const { return missingCapability_; }
@@ -4177,6 +4262,7 @@ public:
                            uint8_t rarityMask, int transferDelayMs, int pulseMs,
                            const std::string& tabletTabName = {}, LoopOptions loop = {}) {
         if (Busy() || stashCycle_) return;
+        lenientPages_.clear(); skippedPages_.clear();
         TabletReforgeGuards::HostCapabilities capabilities;
         capabilities.inventorySnapshots = c->Inventory.ReadSnapshot(1).Supported;
         capabilities.stashTabs = c->Game.HasStashTabs();

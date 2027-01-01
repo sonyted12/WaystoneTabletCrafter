@@ -112,16 +112,31 @@ inline TabletStashPageMatchState MatchStashPageContents(const TabletStashTargets
     return uiSlots.empty() || slots == uiSlots ? TabletStashPageMatchState::Matched : TabletStashPageMatchState::Missing;
 }
 
+// A page that stays unmatched although it is drawn and measured: one thing on it is not as expected (an item that
+// is no tablet of the category, a tablet without a number). It may be used when one list of cells holds the
+// other; the caller takes only tablets of the category, each checked again in its own cell before the click.
+inline bool StashPageNearlyMatches(const TabletStashTargets& targets, const PluginSDK::Inventory& inventory) {
+    if (!IsOwnStashPageId(inventory.InventoryId) || inventory.TotalBoxesX != 12 || inventory.TotalBoxesY != 8 ||
+        inventory.Items.empty())
+        return false;
+    std::set<std::pair<int, int>> slots;
+    for (const auto& item : inventory.Items) slots.emplace(item.SlotX, item.SlotY);
+    const auto uiSlots = TabletStashUiSlots(targets);
+    return std::includes(slots.begin(), slots.end(), uiSlots.begin(), uiSlots.end()) ||
+        std::includes(uiSlots.begin(), uiSlots.end(), slots.begin(), slots.end());
+}
+
 // The shown page among the host's inventories, by its live grid geometry alone (inactive pages and
 // categories carry Grid.Valid=false): the page click's binding (AwaitPage) and the debug recording. Two
 // pages can list the same cells, so the cells never pick a page here; a page without a measured grid is
 // Missing (the caller waits for a scan that measures it), two measured ones are Ambiguous.
 inline TabletStashPageMatch MatchVisibleStashPage(const TabletStashTargets& targets,
-    const std::vector<PluginSDK::Inventory>& inventories, const std::string& category) {
+    const std::vector<PluginSDK::Inventory>& inventories, const std::string& category, bool lenient = false) {
     std::vector<const PluginSDK::Inventory*> geometryMatches;
     for (const auto& inventory : inventories) {
         if (!StashPageGridShown(targets, inventory)) continue;
-        if (MatchStashPageContents(targets, inventory, category) != TabletStashPageMatchState::Missing)
+        if (MatchStashPageContents(targets, inventory, category) != TabletStashPageMatchState::Missing ||
+            (lenient && StashPageNearlyMatches(targets, inventory)))
             geometryMatches.push_back(&inventory);
     }
     if (geometryMatches.size() == 1) {
@@ -136,9 +151,11 @@ inline TabletStashPageMatch MatchVisibleStashPage(const TabletStashTargets& targ
 // (CycleGuards.h PageSight) says of this reading's stamp. A page not shown is Missing whatever cells it
 // lists (a hidden page and the shown one can list the same cells), never matched by its contents.
 inline TabletStashPageMatch MatchBoundStashPage(const TabletStashTargets& targets, const PluginSDK::Inventory& inventory,
-    const std::string& category, bool shown) {
+    const std::string& category, bool shown, bool lenient = false) {
     if (!shown) return {TabletStashPageMatchState::Missing, {}};
-    const auto state = MatchStashPageContents(targets, inventory, category);
+    auto state = MatchStashPageContents(targets, inventory, category);
+    if (state == TabletStashPageMatchState::Missing && lenient && StashPageNearlyMatches(targets, inventory))
+        state = TabletStashPageMatchState::Matched;
     if (state == TabletStashPageMatchState::Missing) return {state, {}};
     return {state, inventory};
 }
